@@ -42,13 +42,19 @@ const isBlockedName = (name) => BLOCKED_EXT.includes(String(name || '').trim().r
 /** 데모 모드에서 파일 한 개의 크기 한도: 브라우저 저장 공간(localStorage)이 작아서 1MB 로 제한한다 */
 const DEMO_FILE_LIMIT = 1024 * 1024;
 const TEAM_STATUS = { planning: '기획 중', active: '진행 중', pending_submit: '제출 대기', done: '완료', published: '게시 완료', archived: '보관' };
-const readAsDataUrl = (file) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error('파일을 읽지 못했습니다.')); r.readAsDataURL(file); });
+const readAsDataUrl = (file, onProgress) => new Promise((ok, no) => {
+  const r = new FileReader();
+  if (onProgress) r.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
+  r.onload = () => ok(r.result); r.onerror = () => no(new Error('파일을 읽지 못했습니다.'));
+  r.readAsDataURL(file);
+});
 /** 파일 입출력: 데모 모드는 브라우저 저장소, 서버 모드는 remote.js 가 Supabase Storage 로 바꿔 끼운다 */
 const FileStore = {
   limitBytes() { return DEMO_FILE_LIMIT; },
-  async put(path, file) {
+  async put(path, file, onProgress) {
     if (file.size > DEMO_FILE_LIMIT) throw new ApiError(`데모 모드에서는 파일을 ${fmtSize(DEMO_FILE_LIMIT)}까지만 올릴 수 있습니다.`);
-    const dataUrl = await readAsDataUrl(file);
+    const dataUrl = await readAsDataUrl(file, onProgress);
+    if (onProgress) onProgress(file.size, file.size);
     Store.db.blobs[path] = { dataUrl, size: file.size, mime: file.type || '', at: new Date().toISOString() };
     Store.save();
     return { size: file.size, mime: file.type || '' };

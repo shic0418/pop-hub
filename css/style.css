@@ -755,3 +755,17 @@ a.tag:hover { color: var(--accent-text); text-decoration: underline; }
 .starter-missing summary { cursor: pointer; }
 .starter-pick { margin-top: 10px; gap: 8px; align-items: center; }
 .starter-pick select { width: 100%; min-width: 0; }
+
+/* ---------- v2.4 파일 올리기 진행 표시 ---------- */
+.upload-progress { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg-subtle); display: grid; gap: 8px; }
+.upload-progress .up-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
+.upload-progress .up-name { font-size: var(--fs-md); font-weight: 600; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload-progress .up-count { flex: none; font-size: var(--fs-sm); color: var(--text-2); }
+.upload-progress .up-track { display: block; height: 8px; border-radius: 4px; background: var(--bg-muted); overflow: hidden; }
+.upload-progress .up-track > span { display: block; height: 100%; background: var(--accent); border-radius: 4px; transform: scaleX(0); transform-origin: left center; transition: transform .2s cubic-bezier(0.16, 1, 0.3, 1); }
+.upload-progress.is-registering .up-track > span { background: var(--ok); }
+.upload-progress .up-meta { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: var(--fs-sm); color: var(--text-2); }
+.upload-progress .up-bytes { color: var(--text-3); }
+/* 폼이 다시 그려져 사라졌을 때 화면 아래에 띄운다 */
+.upload-progress.is-floating { position: fixed; right: 20px; bottom: 20px; z-index: 90; width: min(360px, calc(100vw - 24px)); margin: 0; background: var(--bg); box-shadow: 0 4px 12px rgba(20,20,22,.08); }
+@media (max-width: 480px) { .upload-progress.is-floating { right: 12px; left: 12px; width: auto; bottom: 72px; } }

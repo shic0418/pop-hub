@@ -318,9 +318,39 @@ const Remote = (() => {
     Api.cleanupOrphans = cleanupOrphans;
     // 파일은 Supabase Storage(비공개 버킷 pop-files)에 올린다. 덮어쓰기는 하지 않고(upsert:false), 열람은 60초짜리 서명 주소로만 한다.
     FileStore.limitBytes = () => (Store.db?.settings?.maxUploadMB || 20) * 1048576;
-    FileStore.put = async (path, file) => {
-      const { error } = await client.storage.from('pop-files').upload(path, file, { upsert: false, contentType: file.type || undefined, cacheControl: '3600' });
-      if (error) throw new ApiError(storageError(error.message));
+    // onProgress(올린 바이트, 전체 바이트): supabase-js 업로드는 진행률을 알려 주지 않으므로, 같은 요청을 XHR 로 보내 진행률을 받는다
+    FileStore.put = async (path, file, onProgress) => {
+      if (!/^https?:\/\//.test(cfg.supabaseUrl || '') || typeof XMLHttpRequest === 'undefined') {
+        // 모의 환경 등 실제 주소가 없으면 라이브러리 업로드를 그대로 쓴다
+        const { error } = await client.storage.from('pop-files').upload(path, file, { upsert: false, contentType: file.type || undefined, cacheControl: '3600' });
+        if (error) throw new ApiError(storageError(error.message));
+        if (onProgress) onProgress(file.size, file.size);
+        return { size: file.size, mime: file.type || '' };
+      }
+      const { data } = await client.auth.getSession();
+      const token = data?.session?.access_token;
+      if (!token) throw new ApiError('로그인이 끊어졌습니다. 다시 로그인한 뒤 올려 주세요.');
+      const url = `${cfg.supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/pop-files/${path.split('/').map(encodeURIComponent).join('/')}`;
+      await new Promise((ok, no) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url);
+        xhr.setRequestHeader('authorization', `Bearer ${token}`);
+        xhr.setRequestHeader('apikey', cfg.supabaseAnonKey);
+        xhr.setRequestHeader('x-upsert', 'false');
+        xhr.setRequestHeader('cache-control', 'max-age=3600');
+        xhr.setRequestHeader('content-type', file.type || 'application/octet-stream');
+        if (onProgress) xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) { if (onProgress) onProgress(file.size, file.size); ok(); return; }
+          let msg = xhr.statusText || `HTTP ${xhr.status}`;
+          try { const j = JSON.parse(xhr.responseText); msg = j.message || j.error || msg; } catch { /* 본문이 JSON 이 아니면 상태 문구를 쓴다 */ }
+          if (xhr.status === 413) msg = 'Payload too large';
+          no(new ApiError(storageError(msg)));
+        };
+        xhr.onerror = () => no(new ApiError('네트워크 오류로 파일을 올리지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.'));
+        xhr.onabort = () => no(new ApiError('파일 올리기가 취소되었습니다.'));
+        xhr.send(file);
+      });
       return { size: file.size, mime: file.type || '' };
     };
     FileStore.url = async (path, downloadName) => {

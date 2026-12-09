@@ -1798,12 +1798,63 @@ function asciiName(name) {
   return base + (m[2] || '');
 }
 const newFileId = () => (window.crypto?.randomUUID ? crypto.randomUUID() : uid('f'));
-/** 파일을 저장소에 올리고 경로를 돌려준다. 같은 경로에 덮어쓰지 않는다(경로마다 새 ID). */
-async function uploadFile(prefix, file) {
+/** 파일을 저장소에 올리고 경로를 돌려준다. 같은 경로에 덮어쓰지 않는다(경로마다 새 ID).
+ *  tracker(uploadTracker 결과)를 주면 진행률을 표시한다. */
+async function uploadFile(prefix, file, tracker) {
   checkUploadFile(file);
   const path = `${prefix}${newFileId()}-${asciiName(file.name)}`;
-  await FileStore.put(path, file);
+  const onProgress = tracker ? tracker.begin(file) : undefined;
+  await FileStore.put(path, file, onProgress);
+  if (tracker) tracker.end(file);
   return path;
+}
+/** [v2.4] 파일 올리기 진행 표시. 폼 안(제출 버튼 줄 바로 위)에 띄우고, 그 사이 화면이 다시 그려져 폼이 사라지면 화면 아래에 띄운다.
+ *  전체 진행률은 파일 크기 합 기준. 다 올린 뒤 등록 단계는 registering() 으로 알린다. 끝나면(성공·실패 모두) close(). */
+function uploadTracker(form, files) {
+  const list = files.filter((x) => x && x.size);
+  const total = list.reduce((s, x) => s + x.size, 0) || 1;
+  const frame = window.requestAnimationFrame ? (fn) => window.requestAnimationFrame(fn) : (fn) => setTimeout(fn, 16);
+  let base = 0, cur = 0, idx = 0, name = '', stage = '', scheduled = false, closed = false;
+  const box = document.createElement('div');
+  box.className = 'upload-progress';
+  box.innerHTML = '<div class="up-head"><span class="up-name"></span><span class="up-count num"></span></div>'
+    + '<div class="up-track" role="progressbar" aria-label="파일 올리기 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>'
+    + '<div class="up-meta"><span class="up-stage" aria-live="polite"></span><span class="up-bytes num"></span></div>';
+  const q = (s) => box.querySelector(s);
+  // 제출 버튼이 들어 있는 폼의 직계 자식 바로 앞에 넣는다
+  let anchor = form ? form.querySelector('button:not([type=button])') : null;
+  while (anchor && anchor.parentElement !== form) anchor = anchor.parentElement;
+  if (anchor) form.insertBefore(box, anchor); else if (form) form.appendChild(box);
+  const paint = () => {
+    scheduled = false;
+    if (closed) return;
+    if (!box.isConnected) { box.classList.add('is-floating'); document.body.appendChild(box); }
+    const done = Math.min(total, base + cur);
+    const pct = Math.min(100, Math.floor((done / total) * 100));
+    q('.up-name').textContent = name;
+    q('.up-count').textContent = list.length > 1 ? `${Math.max(1, idx)} / ${list.length}` : '';
+    q('.up-track').setAttribute('aria-valuenow', String(pct));
+    q('.up-track > span').style.transform = `scaleX(${pct / 100})`;
+    q('.up-bytes').textContent = `${pct}% · ${fmtSize(done)} / ${fmtSize(total)}`;
+    if (q('.up-stage').textContent !== stage) q('.up-stage').textContent = stage;
+    box.classList.toggle('is-registering', stage.startsWith('등록'));
+  };
+  const schedule = () => { if (!scheduled) { scheduled = true; frame(paint); } };
+  // 올리는 도중 페이지를 떠나려 하면 확인을 받는다
+  const warn = (e) => { e.preventDefault(); e.returnValue = ''; };
+  window.addEventListener('beforeunload', warn);
+  // 진행 소식이 한동안 없을 때(느린 네트워크) 화면이 다시 그려져도 바로 다시 보이게 한다
+  const watch = setInterval(() => { if (!box.isConnected) schedule(); }, 300);
+  stage = '준비하는 중…'; paint();
+  return {
+    begin(file) {
+      idx++; cur = 0; name = file.name; stage = '올리는 중…'; schedule();
+      return (loaded) => { cur = Math.min(Math.max(0, loaded), file.size); schedule(); };
+    },
+    end(file) { base += file.size; cur = 0; schedule(); },
+    registering() { stage = '올린 파일을 등록하는 중…'; schedule(); },
+    close() { closed = true; clearInterval(watch); window.removeEventListener('beforeunload', warn); box.remove(); },
+  };
 }
 /** 서명 주소가 필요한 이미지를 화면에 채운다 (대표 이미지 등) */
 function hydrateImages() {
@@ -2614,8 +2665,11 @@ Object.assign(Forms, {
   async teamEdit(f, fd) {
     const id = f.dataset.id; const cover = fd.get('cover');
     let coverPath;
-    if (cover && cover.size) coverPath = await uploadFile(`cover/team/${id}/`, cover);
-    await Api.updateTeam(id, { name: fd.get('name'), description: fd.get('description'), goal: fd.get('goal'), coverPath });
+    const tr = cover && cover.size ? uploadTracker(f, [cover]) : null;
+    try {
+      if (tr) { coverPath = await uploadFile(`cover/team/${id}/`, cover, tr); tr.registering(); }
+      await Api.updateTeam(id, { name: fd.get('name'), description: fd.get('description'), goal: fd.get('goal'), coverPath });
+    } finally { if (tr) tr.close(); }
     render(); toast('저장했습니다.', 'ok');
   },
   async teamInvite(f, fd) {
@@ -2627,8 +2681,13 @@ Object.assign(Forms, {
     if (!file || !file.size) throw new Error('올릴 파일을 고르세요.');
     checkUploadFile(file);
     const id = f.dataset.id;
-    const path = await uploadFile(`team/${id}/`, file);
-    const v = await Api.registerTeamFile(id, { path, name: file.name, note: fd.get('note'), fileId: fd.get('fileId') || null });
+    const tr = uploadTracker(f, [file]);
+    let v;
+    try {
+      const path = await uploadFile(`team/${id}/`, file, tr);
+      tr.registering();
+      v = await Api.registerTeamFile(id, { path, name: file.name, note: fd.get('note'), fileId: fd.get('fileId') || null });
+    } finally { tr.close(); }
     render(); toast(`올렸습니다.${v && v.versionNo ? ` (v${v.versionNo})` : ''}`, 'ok');
   },
   async teamNote(f, fd) { await Api.addTeamNote(f.dataset.id, fd.get('kind'), fd.get('body')); render(); toast('등록했습니다.', 'ok'); },
@@ -2661,13 +2720,18 @@ Object.assign(Forms, {
     const cover = fd.get('cover'); const attach = fd.getAll('files').filter((x) => x && x.size);
     [cover && cover.size ? cover : null, ...attach].filter(Boolean).forEach(checkUploadFile);   // 글을 저장하기 전에 파일부터 확인한다
     let post;
-    if (id) { await Api.updatePost(id, data); post = Api.rawPost(id); } else post = await Api.createPost(data);
+    const ups = [cover && cover.size ? cover : null, ...attach].filter(Boolean);
+    const tr = ups.length ? uploadTracker(f, ups) : null;
     try {
-      if (cover && cover.size) await Api.registerPostFile(post.id, { path: await uploadFile(`post/${post.id}/`, cover), name: cover.name, cover: true });
-      for (const file of attach) await Api.registerPostFile(post.id, { path: await uploadFile(`post/${post.id}/`, file), name: file.name });
+      if (id) { await Api.updatePost(id, data); post = Api.rawPost(id); } else post = await Api.createPost(data);
+    } catch (e) { if (tr) tr.close(); throw e; }
+    try {
+      // 파일마다 올리고 바로 등록한다 (중간에 실패해도 앞의 파일은 글에 남는다)
+      if (cover && cover.size) { const path = await uploadFile(`post/${post.id}/`, cover, tr); tr.registering(); await Api.registerPostFile(post.id, { path, name: cover.name, cover: true }); }
+      for (const file of attach) { const path = await uploadFile(`post/${post.id}/`, file, tr); tr.registering(); await Api.registerPostFile(post.id, { path, name: file.name }); }
     } catch (e) {
       toast(`글은 저장되었지만 파일을 올리지 못했습니다: ${e.message}`, 'error'); go(`#/post/${post.id}/edit`); return;
-    }
+    } finally { if (tr) tr.close(); }
     toast(id ? '저장했습니다.' : '올렸습니다.', 'ok'); go(`#/post/${post.id}`);
   },
 });
