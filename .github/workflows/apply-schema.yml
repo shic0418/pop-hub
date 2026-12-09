@@ -1,0 +1,51 @@
+name: apply-schema
+
+# supabase/schema.sql 을 운영 DB 에 적용한다 (Supabase SQL Editor 에서 전체 실행하는 것과 같다).
+# 손으로만 실행한다: Actions → apply-schema → Run workflow → 적용할 브랜치를 고르고 confirm 칸에 apply 입력.
+# 한 트랜잭션으로 실행하므로 중간에 오류가 나면 아무것도 바뀌지 않는다.
+# 필요한 비밀값: SUPABASE_DB_URL (backup 워크플로와 같은 값)
+# 웹페이지(js/)는 스키마를 적용한 뒤에 main 에 올린다 (SETUP.md 4-6 참고).
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: '운영 DB 에 schema.sql 을 적용하려면 apply 를 입력'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apply-schema
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    if: github.event.inputs.confirm == 'apply'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 비밀값 확인
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::error::SUPABASE_DB_URL 비밀값이 없습니다."
+            exit 1
+          fi
+
+      - name: schema.sql 적용 (한 트랜잭션)
+        run: |
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 --single-transaction -q -f supabase/schema.sql
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -q -c "notify pgrst, 'reload schema';"
+
+      - name: 적용 결과 확인
+        run: |
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "
+            select 'migrations: ' || string_agg(name, ', ' order by applied_at) from private.migrations;
+            select 'v2.3 functions: ' || count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname in ('sync_from_parent', 'set_session_starter');
+            select 'fork_project args: ' || pg_get_function_identity_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname = 'fork_project';"
