@@ -335,7 +335,28 @@ const Api = (() => {
     const v = { id: uid('v'), projectId: p.id, message, authorId, createdAt: now(), files: files.map((f) => ({ path: f.path, content: f.content })), ...extra };
     D().versions.push(v);
     p.headVersionId = v.id; p.updatedAt = v.createdAt;
+    // [v2.3] 반영 요청이 승인되면 원본의 새 버전 = 그 수정본의 내용이므로, 그 수정본은 이 버전까지 확인한 것으로 둔다
+    const from = extra.mergeRequestId ? rawProject(find('mergeRequests', extra.mergeRequestId)?.fromProjectId) : null;
+    if (from && from.parentId === p.id) {
+      from.syncedParentVersionId = v.id;
+      D().notifications.filter((n) => n.link === `#/p/${from.id}/sync` && !n.read).forEach((n) => { n.read = true; });
+    }
+    // [v2.3] 바로 아래 수정본의 작성자에게 "원본에 새 버전" 알림 (읽지 않은 같은 알림이 있으면 다시 보내지 않는다)
+    if (!p.deleted && !p.hidden) {
+      D().projects.filter((c) => c.parentId === p.id && !c.deleted && c !== from).forEach((c) => {
+        const link = `#/p/${c.id}/sync`;
+        if (D().notifications.some((n) => n.userId === c.ownerId && n.link === link && !n.read)) return;
+        notify(c.ownerId, `원본 「${p.title}」에 새 버전이 올라왔습니다. 내 수정본 「${c.title}」에 가져올 수 있습니다.`, link);
+      });
+    }
     return v;
+  }
+  const FORK_KINDS = ['feature', 'fix', 'design', 'practice', 'assignment'];
+  function checkForkKind(kind) {
+    const k = String(kind || '').trim();
+    if (!k) return null;
+    if (!FORK_KINDS.includes(k)) fail('잘못된 수정 종류입니다.');
+    return k;
   }
 
   /* ---------- 프로젝트 생성·수정 ---------- */
@@ -393,27 +414,59 @@ const Api = (() => {
     if (p.permission === 'approval') return { ok: true, needsApproval: true };
     return { ok: true, needsApproval: false };
   }
-  function doFork(src, owner, title, description) {
+  function doFork(src, owner, title, description, kind = null) {
     const t = now();
+    const head = find('versions', src.headVersionId);
     const p = { id: uid('p'), title: String(title || '').trim() || `${src.title} 수정본`, description: String(description || '').trim(),
       ownerId: owner.id, parentId: src.id, rootId: src.rootId, permission: 'free', generation: owner.generation, year: operatingYear(),
-      createdAt: t, updatedAt: t, deleted: false, hidden: false, headVersionId: null };
+      createdAt: t, updatedAt: t, deleted: false, hidden: false, headVersionId: null, forkKind: checkForkKind(kind), syncedParentVersionId: head.id };
     D().projects.push(p);
-    const head = find('versions', src.headVersionId);
     addVersion(p, owner.id, head.files, `「${src.title}」에서 수정본 생성`, { forkedFromVersionId: head.id });
     notify(src.ownerId, `${owner.name} 님이 「${src.title}」의 수정본 「${p.title}」을 만들었습니다.`, `#/p/${p.id}`);
     const root = rawProject(src.rootId);
     if (root && root.ownerId !== src.ownerId) notify(root.ownerId, `내 원본 「${root.title}」 트리에 새 수정본 「${p.title}」이 생겼습니다.`, `#/p/${p.id}/tree`);
     return p;
   }
-  function forkProject(id, { title, description }) {
+  /** sessionId: 그 차시의 시작 코드로 과제를 시작할 때. 수정본이 그 차시에 자동으로 연결된다. */
+  function forkProject(id, { title, description, kind, sessionId }) {
     const u = requireActive(); const src = getProject(id);
     const c = forkCheck(src, u);
     if (!c.ok) fail(c.reason);
     if (c.needsApproval) fail('원작자 승인이 필요한 프로젝트입니다. 수정본 요청을 보내세요.');
-    const p = doFork(src, u, title, description);
+    if (!sessionId && String(kind || '').trim() === 'assignment') fail('"차시 과제"는 차시의 시작 코드로 과제를 시작할 때만 쓸 수 있습니다.');
+    if (sessionId) {
+      const s = D().sessions.find((x) => x.id === sessionId) || fail('차시가 없습니다.');
+      if (s.starterProjectId !== src.id) fail('이 차시의 시작 코드가 아닙니다.');
+      if (isPastYear(s.year)) fail('지난 연도 차시에는 과제를 시작할 수 없습니다.');
+      if (D().projectSessions.some((x) => x.sessionId === sessionId && D().projects.some((p) => p.id === x.projectId && p.ownerId === u.id && p.parentId === src.id && !p.deleted))) {
+        fail('이미 이 차시 과제를 시작했습니다. 내 수정본에서 이어서 작업하세요.');
+      }
+    }
+    const p = doFork(src, u, title, description, String(kind || '').trim() || (sessionId ? 'assignment' : null));
+    if (sessionId) D().projectSessions.push({ projectId: p.id, sessionId, linkedBy: u.id });
     Store.save();
     return p;
+  }
+  /** [v2.3] 원본의 최신 버전(parentVersionId)까지 확인했음을 기록한다. files 가 있으면 내 수정본의 새 버전을 만든다. */
+  function syncFromParent(id, parentVersionId, files = null, message = '') {
+    const u = requireActive(); const p = getProject(id);
+    if (p.deleted) fail('삭제된 프로젝트입니다.');
+    if (p.ownerId !== u.id) fail('수정본 작성자만 원본의 변경을 가져올 수 있습니다.');
+    const t = rawProject(p.parentId) || fail('원본이 없는 프로젝트입니다.');
+    if (t.deleted || !canSee(t)) fail('원본이 삭제되었거나 숨김 처리되어 가져올 수 없습니다.');
+    if (parentVersionId !== t.headVersionId) fail('그사이 원본에 새 버전이 올라왔습니다. 새로고침한 뒤 다시 확인하세요.');
+    let v = null;
+    if (files) {
+      checkLen(String(message || '').trim(), 500, '변경 설명');
+      validateFiles(files);
+      if (!sameFileSet(find('versions', p.headVersionId).files, files)) {
+        v = addVersion(p, u.id, files, String(message || '').trim() || `원본 「${t.title}」의 변경 가져오기`);
+      }
+    }
+    p.syncedParentVersionId = parentVersionId;
+    D().notifications.filter((n) => n.userId === u.id && n.link === `#/p/${p.id}/sync`).forEach((n) => { n.read = true; });
+    Store.save();
+    return v ? v.id : null;
   }
   /** 원작자가 졸업생이면 운영진이 대신 처리할 수 있다 */
   function canResolveFor(p, u = me()) {
@@ -421,13 +474,14 @@ const Api = (() => {
     if (p.ownerId === u.id) return true;
     return isStaff(u) && user(p.ownerId).status !== 'active';
   }
-  function requestFork(id, { title, message }) {
+  function requestFork(id, { title, message, kind }) {
     const u = requireActive(); const src = getProject(id);
     const c = forkCheck(src, u);
     if (!c.ok) fail(c.reason);
     if (!c.needsApproval) fail('승인 없이 바로 수정본을 만들 수 있는 프로젝트입니다.');
     if (D().forkRequests.some((r) => r.projectId === id && r.requesterId === u.id && r.status === 'pending')) fail('이미 보낸 요청이 대기 중입니다.');
-    const r = { id: uid('fr'), projectId: id, requesterId: u.id, title: String(title || '').trim(), message: String(message || '').trim(), status: 'pending', createdAt: now() };
+    if (String(kind || '').trim() === 'assignment') fail('"차시 과제"는 차시의 시작 코드로 과제를 시작할 때만 쓸 수 있습니다.');
+    const r = { id: uid('fr'), projectId: id, requesterId: u.id, title: String(title || '').trim(), message: String(message || '').trim(), forkKind: checkForkKind(kind), status: 'pending', createdAt: now() };
     D().forkRequests.push(r);
     notify(src.ownerId, `${u.name} 님이 「${src.title}」의 수정본 만들기를 요청했습니다.`, `#/p/${id}/merge`);
     if (user(src.ownerId).status !== 'active') notifyStaff(`졸업생 프로젝트 「${src.title}」에 수정본 요청이 왔습니다.`, `#/p/${id}/merge`);
@@ -444,7 +498,7 @@ const Api = (() => {
     if (approve) {
       const requester = find('users', r.requesterId);
       if (!requester || requester.status !== 'active') fail('요청한 부원이 활동 중이 아닙니다.');
-      const p = doFork(src, requester, r.title, r.message);
+      const p = doFork(src, requester, r.title, r.message, r.forkKind);
       r.status = 'approved'; r.forkId = p.id;
       notify(requester.id, `「${src.title}」 수정본 요청이 승인되어 「${p.title}」이 만들어졌습니다.`, `#/p/${p.id}`);
     } else {
@@ -464,7 +518,7 @@ const Api = (() => {
     if (p.ownerId !== u.id) audit('project.deleted', p.ownerId, { project: id, title: p.title });
     D().mergeRequests.filter((m) => m.status === 'pending' && (m.fromProjectId === id || m.toProjectId === id)).forEach((m) => { m.status = 'closed'; });
     D().forkRequests.filter((r) => r.status === 'pending' && r.projectId === id).forEach((r) => { r.status = 'closed'; });
-    childrenOf(id).forEach((c) => notify(c.ownerId, `「${c.title}」의 원본 「${p.title}」이 삭제되었습니다. 내 수정본은 그대로 남습니다.`, `#/p/${c.id}`));
+    childrenOf(id).forEach((c) => notify(c.ownerId, `「${c.title}」의 원본 프로젝트가 삭제되었습니다. 내 수정본은 그대로 남습니다.`, `#/p/${c.id}`));
     Store.save();
   }
   function setHidden(id, hidden, withDescendants = false) {
@@ -828,6 +882,26 @@ const Api = (() => {
     if (String(description || '').length > 1000) fail('차시 설명은 1000자까지 쓸 수 있습니다.');
     s.title = title; s.heldOn = heldOn || null; s.description = String(description || '').trim();
     if (past) audit('session.updated_past', null, { session: id, year: s.year, no: s.no, title });
+    Store.save();
+  }
+  /** [v2.3] 차시 과제 시작 코드 지정·해제 (projectId 가 비면 해제) */
+  function setSessionStarter(sessionId, projectId) {
+    requireActive();
+    const s = D().sessions.find((x) => x.id === sessionId) || fail('차시가 없습니다.');
+    const past = isPastYear(s.year);
+    if (past) { if (!isAdmin(me())) fail('지난 연도의 차시는 관리자만 고칠 수 있습니다.'); }
+    else if (!isStaff(me())) fail('운영진 권한이 필요합니다.');
+    const pid = projectId || null;
+    let p = null;
+    if (pid) {
+      p = rawProject(pid) || fail('프로젝트가 없습니다.');
+      if (p.deleted || p.hidden) fail('삭제되었거나 숨김 처리된 프로젝트는 시작 코드로 쓸 수 없습니다.');
+      if (p.permission !== 'free') fail('수정 허용 범위가 "수정 자유"인 프로젝트만 시작 코드로 쓸 수 있습니다.');
+    }
+    if ((s.starterProjectId || null) === pid) return;
+    s.starterProjectId = pid;
+    if (past) audit('session.starter_past', null, { session: sessionId, year: s.year, no: s.no, project: pid });
+    else if (p) D().users.filter((x) => x.status === 'active').forEach((x) => notify(x.id, `${s.no}차시 과제의 시작 코드 「${p.title}」가 올라왔습니다. 수정본으로 과제를 시작하세요.`, `#/activity/${s.year}/${s.no}`));
     Store.save();
   }
   function checkSessionLink(projectId, sessionId) {
@@ -1633,7 +1707,7 @@ const Api = (() => {
     me, isStaff, isAdmin, isOwner, hasRole, hasPerm, canServerDetail, roleLabel, login, logout, user, listUsers, approveUser, rejectUser, setUserStatus, setUserGeneration,
     settings, updateSettings, rawProject, canSee, getProject, listProjects, generations, childrenOf, treeOf, lineage, contributors,
     versionsOf, getVersion, headOf, versionNumber, createProject, updateProjectInfo, commitVersion,
-    forkCheck, forkProject, requestFork, forkRequestsFor, resolveForkRequest, canResolveFor,
+    forkCheck, forkProject, requestFork, forkRequestsFor, resolveForkRequest, canResolveFor, syncFromParent, setSessionStarter, FORK_KINDS,
     deleteProject, setHidden, mergeRequestsTo, mergeRequestsFrom, createMergeRequest, resolveMergeRequest,
     commentsOf, addComment, deleteComment, report, listReports, resolveReport, hiddenProjects,
     notifications, unreadCount, markRead, markAllRead, activity,
