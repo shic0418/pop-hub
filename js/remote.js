@@ -60,6 +60,7 @@ const Remote = (() => {
     id: r.id, title: r.title, description: r.description, ownerId: r.owner_id, parentId: r.parent_id, rootId: r.root_id,
     permission: r.permission, generation: r.generation, year: r.year, createdAt: ts(r.created_at), updatedAt: ts(r.updated_at),
     deleted: r.deleted, deletedAt: ts(r.deleted_at), deletedBy: r.deleted_by, hidden: r.hidden, headVersionId: r.head_version_id,
+    forkKind: r.fork_kind || null, syncedParentVersionId: r.synced_parent_version_id || null,
   });
   const mapVersion = (r) => ({
     id: r.id, projectId: r.project_id, message: r.message, authorId: r.author_id, createdAt: ts(r.created_at), files: r.files,
@@ -70,7 +71,7 @@ const Remote = (() => {
     authorId: r.author_id, message: r.message, status: r.status, createdAt: ts(r.created_at), mergedVersionId: r.merged_version_id,
     note: r.note, resolvedAt: ts(r.resolved_at), resolvedBy: r.resolved_by,
   });
-  const mapFR = (r) => ({ id: r.id, projectId: r.project_id, requesterId: r.requester_id, title: r.title, message: r.message, status: r.status, forkId: r.fork_id, createdAt: ts(r.created_at), resolvedAt: ts(r.resolved_at) });
+  const mapFR = (r) => ({ id: r.id, projectId: r.project_id, requesterId: r.requester_id, title: r.title, message: r.message, forkKind: r.fork_kind || null, status: r.status, forkId: r.fork_id, createdAt: ts(r.created_at), resolvedAt: ts(r.resolved_at) });
   const mapComment = (r) => ({ id: r.id, versionId: r.version_id, path: r.path, line: r.line, authorId: r.author_id, text: r.text, createdAt: ts(r.created_at) });
   const mapContrib = (r) => ({ id: r.id, projectId: r.project_id, userId: r.user_id, mergeRequestId: r.merge_request_id, createdAt: ts(r.created_at) });
   const mapNoti = (r) => ({ id: r.id, userId: r.user_id, text: r.text, link: r.link, read: r.read, createdAt: ts(r.created_at) });
@@ -80,7 +81,7 @@ const Remote = (() => {
   // date 칸은 'YYYY-MM-DD' 문자열로 맞춘다
   const day = (v) => (v == null ? null : v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10));
   const mapYear = (r) => ({ year: r.year, startsOn: day(r.starts_on), endsOn: day(r.ends_on), status: r.status });
-  const mapSession = (r) => ({ id: r.id, year: r.year, no: r.no, title: r.title, heldOn: day(r.held_on), description: r.description });
+  const mapSession = (r) => ({ id: r.id, year: r.year, no: r.no, title: r.title, heldOn: day(r.held_on), description: r.description, starterProjectId: r.starter_project_id || null });
   const mapMembership = (r) => ({ memberId: r.member_id, year: r.year, generation: r.generation, grade: r.grade, roles: r.roles || [], status: r.status, note: r.note || '' });
   const mapReport = (r) => ({ id: r.id, projectId: r.project_id, postId: r.post_id, reporterId: r.reporter_id, reason: r.reason, status: r.status, action: r.action, resolvedBy: r.resolved_by, resolvedAt: ts(r.resolved_at), createdAt: ts(r.created_at) });
   // [2단계] 팀 프로젝트·게시판
@@ -223,8 +224,10 @@ const Remote = (() => {
       p_generation: o.generation === undefined ? null : String(o.generation ?? ''),
     }),
     commitVersion: (id, files, message) => rpc('commit_version', { p_project: id, p_files: plainFiles(files), p_message: message }),
-    forkProject: (id, o) => rpc('fork_project', { p_id: id, p_title: o.title ?? null, p_description: o.description ?? null }),
-    requestFork: (id, o) => rpc('request_fork', { p_id: id, p_title: o.title ?? null, p_message: o.message ?? null }),
+    forkProject: (id, o) => rpc('fork_project', { p_id: id, p_title: o.title ?? null, p_description: o.description ?? null, p_kind: o.kind || null, p_session: o.sessionId || null }),
+    requestFork: (id, o) => rpc('request_fork', { p_id: id, p_title: o.title ?? null, p_message: o.message ?? null, p_kind: o.kind || null }),
+    syncFromParent: (id, parentVersionId, files, message) => rpc('sync_from_parent', { p_project: id, p_parent_version: parentVersionId, p_files: files ? plainFiles(files) : null, p_message: message || null }),
+    setSessionStarter: (sessionId, projectId) => rpc('set_session_starter', { p_session: sessionId, p_project: projectId || null }),
     resolveForkRequest: (id, approve) => rpc('resolve_fork_request', { p_id: id, p_approve: !!approve }),
     deleteProject: (id) => rpc('delete_project', { p_id: id }),
     setHidden: (id, hidden, withDesc = false) => rpc('set_hidden', { p_id: id, p_hidden: !!hidden, p_with_descendants: !!withDesc }),

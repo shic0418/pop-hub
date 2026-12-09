@@ -1702,6 +1702,153 @@ ok(r.err?.includes('수정할 차시'), '빈 목록은 거절');
   ok((await q2(`select count(*)::int n from public.academic_years`))[0].n === 1, '재실행해도 연도는 한 행');
 }
 
+// =====================================================================
+// v2.3: 수정 종류, 원본 업데이트 알림·가져오기, 차시 과제 시작 코드
+// =====================================================================
+{
+  const O = await newMember('o23@school.hs.kr', '원작자23');
+  const F1 = await newMember('f23@school.hs.kr', '수정자23');
+  const F2 = await newMember('g23@school.hs.kr', '수정자23b');
+  const VC = await newMember('vc23@school.hs.kr', '차장23');
+  await as(T, `select appoint_role($1, 'vice')`, [VC]);
+  const AD = T;   // 관리자
+  const mk = async (who, title, perm = 'free', extra = {}) => {
+    const rr = await as(who, `select create_project($1, '', $2, null, $3::jsonb) id`, [title, perm, files(extra)]);
+    if (rr.err) console.log('mk 실패', title, rr.err);
+    return rr.rows[0].id;
+  };
+  const one = async (sql, params = []) => (await db.query(sql, params)).rows[0];
+  const headOf = async (id) => (await one(`select head_version_id h from projects where id = $1`, [id])).h;
+  const notiN = async (who, link) => cnt(`select 1 from notifications where user_id = $1 and link = $2 and not read`, [who, link]);
+  const ORG = await mk(O, '원본23');
+
+  // 40. 수정 종류
+  r = await as(F1, `select fork_project($1, null, null, 'nope') id`, [ORG]);
+  ok(r.err?.includes('수정 종류'), '잘못된 수정 종류는 거절');
+  r = await as(F1, `select fork_project($1, '기능판', null, 'feature') id`, [ORG]);
+  const K1 = r.rows?.[0]?.id;
+  ok(!!K1, '수정 종류를 골라 수정본 생성 (' + (r.err || '') + ')');
+  let row = await one(`select fork_kind, synced_parent_version_id s from projects where id = $1`, [K1]);
+  ok(row.fork_kind === 'feature', '수정 종류 저장');
+  ok(row.s === await headOf(ORG), '수정본은 만든 시점의 원본 버전까지 확인한 것으로 기록');
+  const K2 = (await as(F2, `select fork_project($1) id`, [ORG])).rows[0].id;
+  ok((await one(`select fork_kind from projects where id = $1`, [K2])).fork_kind === null, '수정 종류는 고르지 않아도 됨');
+  const APR = await mk(O, '승인23', 'approval');
+  r = await as(F1, `select request_fork($1, '요청본', '부탁', 'fix')`, [APR]);
+  ok(!r.err, '수정본 요청에 수정 종류 (' + (r.err || '') + ')');
+  const frId = (await one(`select id from fork_requests where project_id = $1`, [APR])).id;
+  r = await as(O, `select resolve_fork_request($1, true)`, [frId]);
+  ok(!r.err && (await one(`select p.fork_kind k from fork_requests f join projects p on p.id = f.fork_id where f.id = $1`, [frId]))?.k === 'fix', '승인되면 요청한 수정 종류로 수정본 생성');
+  r = await as(F1, `select fork_kind from projects where id = $1`, [K1]);
+  ok(r.rows[0]?.fork_kind === 'feature', '수정 종류는 부원이 읽을 수 있음');
+
+  // 41. 원본 업데이트 알림
+  const sync1 = '#/p/' + K1 + '/sync', sync2 = '#/p/' + K2 + '/sync';
+  r = await as(O, `select commit_version($1, $2::jsonb, '원본 개선')`, [ORG, files({ 'main.py': 'print(1)\nprint(3)\n' })]);
+  ok(!r.err, '원본 새 버전');
+  ok(await notiN(F1, sync1) === 1 && await notiN(F2, sync2) === 1, '원본에 새 버전 → 바로 아래 수정본 작성자에게 알림');
+  await as(O, `select commit_version($1, $2::jsonb, '원본 개선2')`, [ORG, files({ 'main.py': 'print(1)\nprint(4)\n' })]);
+  ok(await notiN(F1, sync1) === 1, '읽지 않은 같은 알림이 있으면 다시 보내지 않음');
+  const orgHead = await headOf(ORG);
+
+  // 42. 원본 변경 가져오기
+  r = await as(F2, `select sync_from_parent($1, $2)`, [K1, orgHead]);
+  ok(r.err?.includes('작성자만'), '다른 사람의 수정본에는 가져오기 불가');
+  r = await as(F1, `select sync_from_parent($1, $2)`, [K1, uuidv()]);
+  ok(r.err?.includes('새 버전'), '원본 최신 버전이 아니면 거절');
+  r = await as(F1, `select sync_from_parent($1, $2) v`, [ORG, orgHead]);
+  ok(r.err?.includes('작성자만') || r.err?.includes('원본이 없는'), '원본 프로젝트 자체에는 가져오기 불가');
+  const k1v = await cnt(`select 1 from versions where project_id = $1`, [K1]);
+  r = await as(F1, `select sync_from_parent($1, $2) v`, [K1, orgHead]);
+  ok(!r.err && r.rows[0].v === null && await cnt(`select 1 from versions where project_id = $1`, [K1]) === k1v, '확인만 하면 새 버전 없음');
+  ok((await one(`select synced_parent_version_id s from projects where id = $1`, [K1])).s === orgHead, '확인한 원본 버전이 기록됨');
+  ok(await notiN(F1, sync1) === 0, '확인하면 원본 업데이트 알림이 읽음 처리');
+  const k2v = await cnt(`select 1 from versions where project_id = $1`, [K2]);
+  r = await as(F2, `select sync_from_parent($1, $2, $3::jsonb, '') v`, [K2, orgHead, files({ 'main.py': 'print(1)\nprint(4)\n' })]);
+  ok(!r.err && !!r.rows[0].v, '파일을 골라 가져오면 내 수정본에 새 버전 (' + (r.err || '') + ')');
+  ok(await cnt(`select 1 from versions where project_id = $1`, [K2]) === k2v + 1, '가져오기로 새 버전 1개');
+  ok((await one(`select message from versions where id = $1`, [r.rows?.[0]?.v])).message.includes('원본23'), '변경 설명을 비우면 기본 설명');
+  r = await as(F2, `select sync_from_parent($1, $2, $3::jsonb, 'x')`, [K2, orgHead, JSON.stringify([{ path: 'main.py', content: 'x' }])]);
+  ok(r.err?.includes('README'), '가져온 파일도 같은 규칙으로 검사 (README 필수)');
+  r = await as(F2, `select sync_from_parent($1, $2, $3::jsonb, 'x') v`, [K2, orgHead, files({ 'main.py': 'print(1)\nprint(4)\n' })]);
+  ok(!r.err && r.rows[0].v === null, '내 코드와 같으면 새 버전 없이 확인만');
+  r = await as(F2, `select sync_from_parent($1, $2, 'null'::jsonb) v`, [K2, orgHead]);
+  ok(!r.err && r.rows[0].v === null, 'JSON null 파일 목록은 확인만으로 처리 (' + (r.err || '') + ')');
+  r = await as(F1, `select fork_project($1, null, null, 'assignment') id`, [ORG]);
+  ok(r.err?.includes('차시 과제'), '차시 없이 "차시 과제" 종류는 거절');
+  r = await as(F2, `select request_fork($1, 'x', 'y', 'assignment')`, [APR]);
+  ok(r.err?.includes('차시 과제'), '수정본 요청에도 "차시 과제" 종류는 거절');
+
+  // 43. 반영 요청 승인과 원본 업데이트
+  await as(F1, `select commit_version($1, $2::jsonb, '내 개선')`, [K1, files({ 'main.py': 'print(1)\nprint(5)\n' })]);
+  const mr = (await as(F1, `select create_merge_request($1, '반영 부탁') id`, [K1])).rows[0].id;
+  await db.query(`update notifications set read = true where user_id in ($1, $2)`, [F1, F2]);
+  await as(O, `select commit_version($1, $2::jsonb, '원본 개선3')`, [ORG, files({ 'main.py': 'print(1)\nprint(6)\n' })]);
+  ok(await notiN(F1, sync1) === 1, '반영 요청 대기 중에도 원본 새 버전 알림');
+  r = await as(O, `select resolve_merge_request($1, true)`, [mr]);
+  ok(!r.err, '반영 요청 승인 (' + (r.err || '') + ')');
+  ok((await one(`select synced_parent_version_id s from projects where id = $1`, [K1])).s === await headOf(ORG), '반영 요청이 승인된 수정본은 그 버전까지 확인한 것으로');
+  ok(await notiN(F1, sync1) === 0, '반영 요청이 승인되면 그 수정본의 원본 업데이트 알림은 읽음 처리');
+  ok(await notiN(F2, sync2) === 1, '다른 수정본 작성자에게는 알림');
+  // 기존 DB 이전: 승인된 반영 요청이 있는 수정본은 승인으로 생긴 원본 버전까지 확인한 것으로 채운다 (한 번만)
+  const mergedV = (await one(`select merged_version_id m from merge_requests where id = $1`, [mr])).m;
+  await db.query(`update projects set synced_parent_version_id = null where id in ($1, $2)`, [K1, K2]);
+  await db.query(`delete from private.migrations where name = 'v2.3_synced_parent'`);
+  let mErr3 = null; try { await db.exec(readFileSync(schemaPath, 'utf8')); } catch (e) { mErr3 = e.message; }
+  ok(!mErr3, 'v2.3 이전 재실행 (' + (mErr3 || '성공') + ')');
+  ok((await one(`select synced_parent_version_id s from projects where id = $1`, [K1])).s === mergedV, '이전: 반영 요청이 승인된 수정본은 승인 버전까지 확인한 것으로');
+  const k2fork = (await one(`select forked_from_version_id f from versions where project_id = $1 and forked_from_version_id is not null`, [K2])).f;
+  ok((await one(`select synced_parent_version_id s from projects where id = $1`, [K2])).s === k2fork, '이전: 그 외 수정본은 만든 시점의 원본 버전으로');
+  await db.query(`update projects set synced_parent_version_id = null where id = $1`, [K2]);
+  await db.exec(readFileSync(schemaPath, 'utf8'));
+  ok((await one(`select synced_parent_version_id s from projects where id = $1`, [K2])).s === null, '이전 채우기는 한 번만 (재실행해도 덮어쓰지 않음)');
+  await db.query(`update projects set synced_parent_version_id = $2 where id = $1`, [K2, orgHead]);
+
+  // 44. 숨김·삭제된 원본
+  await as(AD, `select set_hidden($1, true)`, [ORG]);
+  await db.query(`update notifications set read = true where user_id = $1`, [F2]);
+  await db.query(`select private.add_version($1, $2, $3::jsonb, '숨김 중')`, [ORG, O, files({ 'main.py': 'print(9)\n' })]);
+  ok(await notiN(F2, sync2) === 0, '숨김 처리된 원본의 새 버전은 알리지 않음');
+  r = await as(F2, `select sync_from_parent($1, $2)`, [K2, await headOf(ORG)]);
+  ok(r.err?.includes('숨김'), '숨김 원본에서는 가져오기 불가');
+  await as(AD, `select set_hidden($1, false)`, [ORG]);
+  r = await as(O, `select delete_project($1)`, [APR]);
+  const APRF = (await one(`select fork_id from fork_requests where id = $1`, [frId])).fork_id;
+  r = await as(F1, `select sync_from_parent($1, $2)`, [APRF, await headOf(APR)]);
+  ok(r.err?.includes('삭제'), '삭제된 원본에서는 가져오기 불가');
+
+  // 45. 차시 과제 시작 코드
+  const S5 = (await one(`select id from sessions where year = ${curYear} and no = 5`)).id;
+  const SP5 = (await one(`select id from sessions where year = ${curYear - 1} and no = 5`)).id;
+  const STARTER = await mk(VC, '5차시 시작코드');
+  const VIEWONLY = await mk(VC, '보기전용', 'view');
+  r = await as(F1, `select set_session_starter($1, $2)`, [S5, STARTER]);
+  ok(r.err?.includes('운영진'), '일반 부원은 시작 코드 지정 불가');
+  r = await as(VC, `select set_session_starter($1, $2)`, [S5, VIEWONLY]);
+  ok(r.err?.includes('수정 자유'), '"수정 자유"가 아닌 프로젝트는 시작 코드로 지정 불가');
+  r = await as(VC, `select set_session_starter($1, $2)`, [SP5, STARTER]);
+  ok(r.err?.includes('관리자'), '지난 연도 차시의 시작 코드는 관리자만');
+  r = await as(VC, `select set_session_starter($1, $2)`, [S5, STARTER]);
+  ok(!r.err, '운영진이 시작 코드 지정 (' + (r.err || '') + ')');
+  ok(await notiN(F1, `#/activity/${curYear}/5`) === 1, '시작 코드 지정 → 활동 부원에게 알림');
+  r = await as(F1, `select starter_project_id s from sessions where id = $1`, [S5]);
+  ok(r.rows[0]?.s === STARTER, '부원도 시작 코드를 읽을 수 있음');
+  r = await as(F1, `select fork_project($1, '과제', null, null, $2) id`, [ORG, S5]);
+  ok(r.err?.includes('시작 코드가 아닙니다'), '시작 코드가 아닌 프로젝트로는 차시 과제를 시작할 수 없음');
+  r = await as(F1, `select fork_project($1, '내 과제', null, null, $2) id`, [STARTER, S5]);
+  const TASK = r.rows?.[0]?.id;
+  ok(!!TASK, '시작 코드로 과제 시작 (' + (r.err || '') + ')');
+  ok(await cnt(`select 1 from project_sessions where project_id = $1 and session_id = $2`, [TASK, S5]) === 1, '과제 수정본이 차시에 자동 연결');
+  ok((await one(`select fork_kind from projects where id = $1`, [TASK])).fork_kind === 'assignment', '과제 수정본의 종류는 "차시 과제"');
+  r = await as(AD, `select set_session_starter($1, $2)`, [SP5, STARTER]);
+  ok(!r.err && await cnt(`select 1 from audit_logs where action = 'session.starter_past'`) >= 1, '관리자의 지난 연도 시작 코드 지정은 감사 기록에 남음');
+  r = await as(F2, `select fork_project($1, '작년', null, null, $2) id`, [STARTER, SP5]);
+  ok(r.err?.includes('지난 연도'), '지난 연도 차시로는 과제를 시작할 수 없음');
+  r = await as(VC, `select set_session_starter($1, null)`, [S5]);
+  ok(!r.err && (await one(`select starter_project_id s from sessions where id = $1`, [S5])).s === null, '시작 코드 해제');
+  ok(await cnt(`select 1 from project_sessions where project_id = $1`, [TASK]) === 1, '해제해도 이미 만든 과제의 차시 연결은 남음');
+}
+
 
 // 39. 클라이언트 CSV 파서 (js/util.js 의 parseRosterCsv)
 {

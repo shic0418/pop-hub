@@ -87,6 +87,12 @@ create table if not exists public.versions (
 );
 create index if not exists versions_project_idx on public.versions (project_id);
 
+-- [v2.3] 수정 종류(수정본을 만들 때 고름)와, 원본의 어느 버전까지 확인·반영했는지
+alter table public.projects add column if not exists fork_kind text
+  check (fork_kind in ('feature', 'fix', 'design', 'practice', 'assignment'));
+alter table public.projects add column if not exists synced_parent_version_id uuid;
+-- (기존 수정본의 값 채우기는 아래 private.migrations 표를 만든 뒤 한 번만 한다)
+
 create table if not exists public.merge_requests (
   id                 uuid primary key default gen_random_uuid(),
   from_project_id    uuid not null references public.projects (id),
@@ -114,6 +120,9 @@ create table if not exists public.fork_requests (
   created_at    timestamptz not null default clock_timestamp(),
   resolved_at   timestamptz
 );
+-- [v2.3] 승인 후 만들어질 수정본의 수정 종류
+alter table public.fork_requests add column if not exists fork_kind text
+  check (fork_kind in ('feature', 'fix', 'design', 'practice', 'assignment'));
 
 create table if not exists public.comments (
   id          uuid primary key default gen_random_uuid(),
@@ -281,6 +290,8 @@ create table if not exists public.sessions (
   description  text not null default '',
   unique (year, no)
 );
+-- [v2.3] 차시 과제의 시작 코드: 부원이 이 프로젝트의 수정본으로 과제를 시작한다
+alter table public.sessions add column if not exists starter_project_id uuid references public.projects (id);
 create table if not exists public.membership_history (
   member_id   uuid not null references public.profiles (id) on delete cascade,
   year        int not null,
@@ -318,6 +329,25 @@ create table if not exists private.migrations (
   name        text primary key,
   applied_at  timestamptz not null default now()
 );
+
+-- [v2.3] 기존 수정본이 원본의 어느 버전까지 확인했는지 한 번만 채운다.
+--  1) 수정본을 만든 시점의 원본 버전  2) 그 뒤 반영 요청이 승인됐으면, 승인으로 생긴 원본 버전(내용이 이 수정본과 같다)
+do $$
+begin
+  if not exists (select 1 from private.migrations where name = 'v2.3_synced_parent') then
+    update public.projects p set synced_parent_version_id = v.forked_from_version_id
+      from public.versions v
+      where v.project_id = p.id and v.forked_from_version_id is not null
+        and p.parent_id is not null and p.synced_parent_version_id is null;
+    update public.projects p set synced_parent_version_id = m.merged_version_id
+      from (select distinct on (from_project_id) from_project_id, to_project_id, merged_version_id
+              from public.merge_requests
+             where status = 'approved' and merged_version_id is not null
+             order by from_project_id, resolved_at desc nulls last) m
+      where m.from_project_id = p.id and m.to_project_id = p.parent_id;
+    insert into private.migrations (name) values ('v2.3_synced_parent');
+  end if;
+end $$;
 
 -- 운영 연도 규칙: N년 3월 1일 ~ N+1년 2월 말일 (한국 시간)
 create or replace function private.year_of(p_ts timestamptz) returns int
@@ -565,12 +595,29 @@ create or replace function private.add_version(
   p_forked_from uuid default null, p_mr uuid default null, p_approved_by uuid default null
 ) returns uuid
 language plpgsql security definer set search_path = public as $$
-declare v_id uuid;
+declare v_id uuid; v_from uuid; p projects; c record; v_link text;
 begin
   insert into versions (project_id, message, author_id, files, forked_from_version_id, merge_request_id, approved_by)
   values (p_project, p_message, p_author, private.clean_files(p_files), p_forked_from, p_mr, p_approved_by)
   returning id into v_id;
-  update projects set head_version_id = v_id, updated_at = clock_timestamp() where id = p_project;
+  update projects set head_version_id = v_id, updated_at = clock_timestamp() where id = p_project
+    returning * into p;
+  -- [v2.3] 반영 요청이 승인되면 원본의 새 버전 = 그 수정본의 내용이므로, 그 수정본은 이 버전까지 확인한 것으로 둔다
+  if p_mr is not null then
+    select from_project_id into v_from from merge_requests where id = p_mr;
+    update projects set synced_parent_version_id = v_id where id = v_from and parent_id = p_project;
+    update notifications set read = true where link = '#/p/' || v_from || '/sync' and not read;
+  end if;
+  -- [v2.3] 바로 아래 수정본의 작성자에게 "원본에 새 버전" 알림 (읽지 않은 같은 알림이 있으면 다시 보내지 않는다)
+  if not p.deleted and not p.hidden then
+    for c in select id, owner_id, title from projects
+              where parent_id = p_project and not deleted and id is distinct from v_from loop
+      v_link := '#/p/' || c.id || '/sync';
+      if not exists (select 1 from notifications where user_id = c.owner_id and link = v_link and not read) then
+        perform private.notify(c.owner_id, format('원본 「%s」에 새 버전이 올라왔습니다. 내 수정본 「%s」에 가져올 수 있습니다.', p.title, c.title), v_link);
+      end if;
+    end loop;
+  end if;
   return v_id;
 end $$;
 
@@ -594,7 +641,16 @@ language sql stable security definer set search_path = public as $$
     or (private.is_staff() and coalesce((select status from profiles where id = p.owner_id), '') <> 'active'))
 $$;
 
-create or replace function private.do_fork(src projects, owner profiles, p_title text, p_description text) returns uuid
+-- [v2.3] 수정 종류(p_kind)를 받도록 바뀌었다
+drop function if exists private.do_fork(projects, profiles, text, text);
+create or replace function private.check_fork_kind(p_kind text) returns text
+language plpgsql immutable as $$
+begin
+  if nullif(trim(p_kind), '') is null then return null; end if;
+  if trim(p_kind) not in ('feature', 'fix', 'design', 'practice', 'assignment') then raise exception '잘못된 수정 종류입니다.'; end if;
+  return trim(p_kind);
+end $$;
+create or replace function private.do_fork(src projects, owner profiles, p_title text, p_description text, p_kind text default null) returns uuid
 language plpgsql security definer set search_path = public as $$
 declare
   v_id uuid := gen_random_uuid();
@@ -603,8 +659,9 @@ declare
   v_title text := coalesce(nullif(trim(p_title), ''), src.title || ' 수정본');
 begin
   select * into head from versions where id = src.head_version_id;
-  insert into projects (id, title, description, owner_id, parent_id, root_id, permission, generation, year)
-  values (v_id, v_title, coalesce(trim(p_description), ''), owner.id, src.id, src.root_id, 'free', owner.generation, private.year_of(now()));
+  insert into projects (id, title, description, owner_id, parent_id, root_id, permission, generation, year, fork_kind, synced_parent_version_id)
+  values (v_id, v_title, coalesce(trim(p_description), ''), owner.id, src.id, src.root_id, 'free', owner.generation, private.year_of(now()),
+          private.check_fork_kind(p_kind), head.id);
   perform private.add_version(v_id, owner.id, head.files, format('「%s」에서 수정본 생성', src.title), head.id);
   perform private.notify(src.owner_id, format('%s 님이 「%s」의 수정본 「%s」을 만들었습니다.', owner.name, src.title, v_title), '#/p/' || v_id);
   select * into root from projects where id = src.root_id;
@@ -948,19 +1005,35 @@ end $$;
 -- ---------------------------------------------------------------------
 -- RPC: 수정본(포크)
 -- ---------------------------------------------------------------------
-create or replace function public.fork_project(p_id uuid, p_title text default null, p_description text default null) returns uuid
+-- [v2.3] 수정 종류(p_kind)와 차시 과제(p_session: 그 차시의 시작 코드일 때만 차시에 자동 연결)
+drop function if exists public.fork_project(uuid, text, text);
+create or replace function public.fork_project(
+  p_id uuid, p_title text default null, p_description text default null, p_kind text default null, p_session uuid default null
+) returns uuid
 language plpgsql security definer set search_path = public as $$
-declare u profiles; src projects; chk text;
+declare u profiles; src projects; chk text; s sessions; v_fork uuid;
 begin
   u := private.require_active();
   src := private.get_project(p_id);
   chk := private.fork_check(src, u);
   if chk = 'approval' then raise exception '원작자 승인이 필요한 프로젝트입니다. 수정본 요청을 보내세요.'; end if;
   if chk <> 'ok' then raise exception '%', chk; end if;
-  return private.do_fork(src, u, p_title, p_description);
+  if p_session is null and trim(coalesce(p_kind, '')) = 'assignment' then raise exception '"차시 과제"는 차시의 시작 코드로 과제를 시작할 때만 쓸 수 있습니다.'; end if;
+  if p_session is not null then
+    select * into s from sessions where id = p_session;
+    if s.id is null then raise exception '차시가 없습니다.'; end if;
+    if s.starter_project_id is distinct from src.id then raise exception '이 차시의 시작 코드가 아닙니다.'; end if;
+    if s.year <> private.year_of(now()) then raise exception '지난 연도 차시에는 과제를 시작할 수 없습니다.'; end if;
+  end if;
+  v_fork := private.do_fork(src, u, p_title, p_description, coalesce(nullif(trim(p_kind), ''), case when p_session is not null then 'assignment' end));
+  if p_session is not null then
+    insert into project_sessions (project_id, session_id, linked_by) values (v_fork, p_session, u.id) on conflict do nothing;
+  end if;
+  return v_fork;
 end $$;
 
-create or replace function public.request_fork(p_id uuid, p_title text default null, p_message text default null) returns void
+drop function if exists public.request_fork(uuid, text, text);
+create or replace function public.request_fork(p_id uuid, p_title text default null, p_message text default null, p_kind text default null) returns void
 language plpgsql security definer set search_path = public as $$
 declare u profiles; src projects; chk text;
 begin
@@ -973,8 +1046,9 @@ begin
     raise exception '이미 보낸 요청이 대기 중입니다.';
   end if;
   perform private.check_len(p_title, 100, '제목'); perform private.check_len(p_message, 1000, '요청 메시지');
-  insert into fork_requests (project_id, requester_id, title, message)
-  values (p_id, u.id, coalesce(trim(p_title), ''), coalesce(trim(p_message), ''));
+  if trim(coalesce(p_kind, '')) = 'assignment' then raise exception '"차시 과제"는 차시의 시작 코드로 과제를 시작할 때만 쓸 수 있습니다.'; end if;
+  insert into fork_requests (project_id, requester_id, title, message, fork_kind)
+  values (p_id, u.id, coalesce(trim(p_title), ''), coalesce(trim(p_message), ''), private.check_fork_kind(p_kind));
   perform private.notify(src.owner_id, format('%s 님이 「%s」의 수정본 만들기를 요청했습니다.', u.name, src.title), '#/p/' || p_id || '/merge');
   if (select status from profiles where id = src.owner_id) <> 'active' then
     perform private.notify_staff(format('졸업생 프로젝트 「%s」에 수정본 요청이 왔습니다.', src.title), '#/p/' || p_id || '/merge');
@@ -995,7 +1069,7 @@ begin
     if src.deleted or src.permission = 'view' then raise exception '지금은 수정본을 만들 수 없는 상태입니다(삭제 또는 보기만 가능).'; end if;
     select * into requester from profiles where id = r.requester_id;
     if requester.id is null or requester.status <> 'active' then raise exception '요청한 부원이 활동 중이 아닙니다.'; end if;
-    v_fork := private.do_fork(src, requester, r.title, r.message);
+    v_fork := private.do_fork(src, requester, r.title, r.message, r.fork_kind);
     update fork_requests set status = 'approved', fork_id = v_fork, resolved_at = clock_timestamp() where id = p_id;
     perform private.notify(requester.id, format('「%s」 수정본 요청이 승인되어 수정본이 만들어졌습니다.', src.title), '#/p/' || v_fork);
   else
@@ -1065,6 +1139,41 @@ begin
     perform private.notify(m.author_id, format('「%s」에 보낸 반영 요청이 거절되었습니다.%s', t.title,
       case when coalesce(trim(p_note), '') <> '' then ' 사유: ' || trim(p_note) else '' end), '#/p/' || t.id || '/merge');
   end if;
+end $$;
+
+-- ---------------------------------------------------------------------
+-- RPC: 원본 업데이트 가져오기 [v2.3]
+--  수정본 작성자가 원본의 최신 버전(p_parent_version)까지 확인했음을 기록한다.
+--  p_files 가 있으면 (파일별로 고른 결과로) 내 수정본의 새 버전을 만들고, 없으면 "확인만" 한다.
+-- ---------------------------------------------------------------------
+create or replace function public.sync_from_parent(
+  p_project uuid, p_parent_version uuid, p_files jsonb default null, p_message text default null
+) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare u profiles; p projects; t projects; head versions; v_id uuid;
+begin
+  u := private.require_active();
+  p := private.get_project(p_project);
+  if p.deleted then raise exception '삭제된 프로젝트입니다.'; end if;
+  if p.owner_id <> u.id then raise exception '수정본 작성자만 원본의 변경을 가져올 수 있습니다.'; end if;
+  select * into t from projects where id = p.parent_id;
+  if t.id is null then raise exception '원본이 없는 프로젝트입니다.'; end if;
+  if t.deleted or not private.can_read_code(t.id) then raise exception '원본이 삭제되었거나 숨김 처리되어 가져올 수 없습니다.'; end if;
+  if p_parent_version is distinct from t.head_version_id then
+    raise exception '그사이 원본에 새 버전이 올라왔습니다. 새로고침한 뒤 다시 확인하세요.';
+  end if;
+  if p_files is not null and jsonb_typeof(p_files) <> 'null' then
+    perform private.check_len(trim(p_message), 500, '변경 설명');
+    perform private.validate_files(p_files);
+    select * into head from versions where id = p.head_version_id;
+    if private.files_map(head.files) <> private.files_map(p_files) then
+      v_id := private.add_version(p.id, u.id, p_files,
+        coalesce(nullif(trim(p_message), ''), format('원본 「%s」의 변경 가져오기', t.title)));
+    end if;
+  end if;
+  update projects set synced_parent_version_id = p_parent_version where id = p.id;
+  update notifications set read = true where user_id = u.id and link = '#/p/' || p.id || '/sync' and not read;
+  return v_id;
 end $$;
 
 -- ---------------------------------------------------------------------
@@ -1501,6 +1610,37 @@ begin
   delete from project_sessions where project_id = p_project_id and session_id = p_session_id;
   if v_past then
     perform private.audit('session.unlink_past', (select owner_id from projects where id = p_project_id), jsonb_build_object('project', p_project_id, 'session', p_session_id));
+  end if;
+end $$;
+
+-- [v2.3] 차시 과제 시작 코드 지정·해제 (p_project = null 이면 해제). 올해는 운영진, 지난 연도는 관리자(감사 기록).
+create or replace function public.set_session_starter(p_session uuid, p_project uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare u profiles; s sessions; p projects; v_past boolean; r record;
+begin
+  u := private.require_active();
+  select * into s from sessions where id = p_session;
+  if s.id is null then raise exception '차시가 없습니다.'; end if;
+  v_past := s.year <> private.year_of(now());
+  if v_past then
+    if not private.is_admin() then raise exception '지난 연도의 차시는 관리자만 고칠 수 있습니다.'; end if;
+  elsif not private.is_staff() then
+    raise exception '운영진 권한이 필요합니다.';
+  end if;
+  if p_project is not null then
+    p := private.get_project(p_project);
+    if p.deleted or p.hidden then raise exception '삭제되었거나 숨김 처리된 프로젝트는 시작 코드로 쓸 수 없습니다.'; end if;
+    if p.permission <> 'free' then raise exception '수정 허용 범위가 "수정 자유"인 프로젝트만 시작 코드로 쓸 수 있습니다.'; end if;
+  end if;
+  if s.starter_project_id is not distinct from p_project then return; end if;
+  update sessions set starter_project_id = p_project where id = p_session;
+  if v_past then
+    perform private.audit('session.starter_past', null, jsonb_build_object('session', p_session, 'year', s.year, 'no', s.no, 'project', p_project));
+  elsif p_project is not null then
+    for r in select id from profiles where status = 'active' loop
+      perform private.notify(r.id, format('%s차시 과제의 시작 코드 「%s」가 올라왔습니다. 수정본으로 과제를 시작하세요.', s.no, p.title),
+        '#/activity/' || s.year || '/' || s.no);
+    end loop;
   end if;
 end $$;
 

@@ -46,15 +46,67 @@ const roleBadge = (u) => (roleCodesOf(u).length ? roleCodesOf(u).map((c) => html
 const typeBadge = (p) => (p.parentId ? html`<span class="badge badge-fork">${icon('GitFork', 12)}수정본</span>` : html`<span class="badge badge-root">원본</span>`);
 const permBadge = (p) => html`<span class="badge" title="${PERM_DESC[p.permission]}">${icon(PERM_ICON[p.permission], 12)}${PERM_LABEL[p.permission]}</span>`;
 const genText = (g) => (g != null ? `${g}기` : '기수 미지정');
+// 삭제된 프로젝트의 제목은 운영진에게만 보여 준다 (삭제한 내용이 계보·목록으로 다시 드러나지 않게)
+const deletedForMe = (p) => !!p && p.deleted && !Api.isStaff(Api.me());
 function projTitle(p) {
   if (!p) return '(없음)';
   if (p.hidden && !Api.isStaff(Api.me())) return '(숨김 처리된 프로젝트)';
+  if (deletedForMe(p)) return '(삭제된 프로젝트)';
   return p.title;
 }
 function projLink(p) {
   if (!p) return html`<span class="faint">(없음)</span>`;
   if (!Api.canSee(p)) return html`<span class="faint">숨김 처리된 프로젝트</span>`;
+  if (deletedForMe(p)) return html`<span class="faint">삭제된 프로젝트</span>`;
   return html`<a class="link" href="#/p/${p.id}">${p.title}</a>${p.deleted ? html` <span class="badge badge-danger">삭제됨</span>` : ''}`;
+}
+/* [v2.3] 수정 종류 */
+const FORK_KIND_LABEL = { feature: '기능 추가', fix: '버그 수정', design: '디자인·모양', practice: '연습·학습', assignment: '차시 과제' };
+const FORK_KIND_ICON = { feature: 'Sparkles', fix: 'Bug', design: 'Palette', practice: 'GraduationCap', assignment: 'CalendarDays' };
+const kindBadge = (p) => (p && p.forkKind && FORK_KIND_LABEL[p.forkKind] ? html`<span class="badge badge-kind">${icon(FORK_KIND_ICON[p.forkKind], 12)}${FORK_KIND_LABEL[p.forkKind]}</span>` : '');
+const kindSelect = (cur = '') => html`<label class="field"><span>수정 종류 <span class="faint">(선택)</span></span><select name="kind">
+  <option value="">고르지 않음</option>${Object.entries(FORK_KIND_LABEL).filter(([k]) => k !== 'assignment' || cur === 'assignment').map(([k, l]) => html`<option value="${k}" ${k === cur ? raw('selected') : ''}>${l}</option>`)}</select></label>`;
+/** 이 수정본이 원본의 어느 버전까지 확인·반영했는가 (예전 데이터는 수정본을 만든 시점의 원본 버전) */
+function syncBaseOf(p) {
+  if (!p || !p.parentId) return null;
+  if (p.syncedParentVersionId) return p.syncedParentVersionId;
+  const vs = Store.db.versions.filter((v) => v.projectId === p.id && v.forkedFromVersionId);
+  return vs.length ? vs[0].forkedFromVersionId : null;
+}
+const versionOrNull = (id) => (id ? Store.db.versions.find((v) => v.id === id) || null : null);
+/** 수정본이 원본(확인한 버전) 대비 바꾼 줄 수. 버전은 바뀌지 않으므로 결과를 기억해 둔다. */
+const lineStatsCache = new Map();
+// 파일의 줄 수 (끝의 줄바꿈 하나는 줄로 세지 않는다)
+const countLines = (s) => (s === '' ? 0 : s.replace(/\n$/, '').split('\n').length);
+function forkLineStats(p) {
+  // 원본이 삭제·숨김이면 일반 부원에게는 그 원본과의 차이도 보여 주지 않는다
+  const parent = p && p.parentId ? Api.rawProject(p.parentId) : null;
+  if (!parent || ((parent.deleted || parent.hidden) && !Api.isStaff(Api.me()))) return null;
+  const base = versionOrNull(syncBaseOf(p)); const head = versionOrNull(p.headVersionId);
+  if (!base || !head) return null;
+  const key = base.id + '|' + head.id;
+  if (!lineStatsCache.has(key)) {
+    let plus = 0, minus = 0;
+    compareFileSets(base.files, head.files).forEach((f) => {
+      if (f.status === 'same') return;
+      if (f.status === 'added') { plus += countLines(f.b); return; }
+      if (f.status === 'removed') { minus += countLines(f.a); return; }
+      diffLines(f.a, f.b).forEach((o) => { if (o.t === 'add') plus++; else if (o.t === 'del') minus++; });
+    });
+    lineStatsCache.set(key, { plus, minus });
+  }
+  return lineStatsCache.get(key);
+}
+/** 원본에 아직 확인하지 않은 새 버전이 있는가 (작성자 본인에게만 의미가 있다) */
+function parentUpdateOf(p) {
+  if (!p || !p.parentId || p.deleted) return null;
+  const parent = Api.rawProject(p.parentId);
+  if (!parent || parent.deleted || !Api.canSee(parent) || !parent.headVersionId) return null;
+  const base = syncBaseOf(p);
+  if (!base || base === parent.headVersionId) return null;
+  const all = Api.versionsOf(parent.id); // 최신이 앞
+  const idx = all.findIndex((v) => v.id === base);
+  return { parent, base, head: parent.headVersionId, count: idx < 0 ? null : idx };
 }
 /** 간결한 빈 상태: 거대한 상자 대신 한 줄 제목 + 설명 + (선택) 행동 */
 function empty(title, desc = '', action = '') {
@@ -135,7 +187,8 @@ function route(parts, q, u) {
     case 'admin': return viewAdmin(q);
     case 'p':
       if (c === 'edit') return viewEdit(b);
-      if (c === 'fork') return viewFork(b);
+      if (c === 'fork') return viewFork(b, q);
+      if (c === 'sync') return viewSync(b);
       return viewProject(b, c || 'code', q);
     default: throw new Error('페이지를 찾을 수 없습니다.');
   }
@@ -315,8 +368,8 @@ function viewProject(id, tab, q) {
   const u = Api.me();
   if (p.deleted && !Api.isStaff(u)) {
     return html`
-    <div class="eyebrow"><a href="#/">프로젝트</a>${icon('ChevronRight', 13)}<span>${p.title}</span></div>
-    ${pageHeader(`삭제된 프로젝트: ${p.title}`, `${fmtDate(p.deletedAt)}에 삭제되었습니다. 이 프로젝트에서 이어진 수정본은 그대로 남아 있습니다.`)}
+    <div class="eyebrow"><a href="#/">프로젝트</a>${icon('ChevronRight', 13)}<span>삭제된 프로젝트</span></div>
+    ${pageHeader('삭제된 프로젝트', `${fmtDate(p.deletedAt)}에 삭제되었습니다. 이 프로젝트에서 이어진 수정본은 그대로 남아 있습니다.`)}
     <section class="section"><div class="section-head"><h2>계보</h2></div>${renderTree(p.rootId, p.id)}</section>`;
   }
   if (!TABS.some(([k]) => k === tab)) throw new Error('없는 탭입니다.');
@@ -349,7 +402,7 @@ function projectHeader(p, u) {
   <div class="eyebrow"><a href="#/">프로젝트</a>${icon('ChevronRight', 13)}<a href="#/u/${owner.id}">${owner.name}</a>${icon('ChevronRight', 13)}<span>${p.title}</span></div>
   <div class="proj-head">
     <div class="grow">
-      <h1><span class="t-text">${p.title}</span> ${typeBadge(p)}${p.hidden ? html`<span class="badge badge-warn">${icon('EyeOff', 12)}숨김 처리됨</span>` : ''}${p.deleted ? html`<span class="badge badge-danger">삭제됨 · 운영진에게만 보임</span>` : ''}</h1>
+      <h1><span class="t-text">${p.title}</span> ${typeBadge(p)}${kindBadge(p)}${p.hidden ? html`<span class="badge badge-warn">${icon('EyeOff', 12)}숨김 처리됨</span>` : ''}${p.deleted ? html`<span class="badge badge-danger">삭제됨 · 운영진에게만 보임</span>` : ''}</h1>
       ${p.parentId ? html`<div class="origin">
         ${icon('CornerDownRight', 14)}<span class="path">${lineage.map((x, i) => html`${i ? html`<span class="sep" aria-hidden="true">/</span>` : ''}${projLink(x)}`)}</span>
         ${rootOwner ? html`<span class="faint">원작자 <a class="link" href="#/u/${rootOwner.id}">${rootOwner.name}</a></span>` : ''}
@@ -359,6 +412,7 @@ function projectHeader(p, u) {
       ${p.description ? html`<p class="desc">${p.description}</p>` : ''}
       <div class="meta">${userChip(owner)}<span>${genText(p.generation)}</span><span title="${PERM_DESC[p.permission]}">${icon(PERM_ICON[p.permission], 13)}${PERM_LABEL[p.permission]}</span><span>${fmtDate(p.createdAt).slice(0, 10)} 생성</span>${Api.sessionsOfProject(p.id).length ? html`<span>${icon('CalendarDays', 13)}${Api.sessionsOfProject(p.id).map((s, i) => html`${i ? ', ' : ''}<a class="link" href="#/activity/${s.year}/${s.no}">${s.year} ${s.no}차시</a>`)}</span>` : ''}${contributors.length ? html`<span>기여 ${contributors.map((c, i) => html`${i ? ', ' : ''}<a class="link" href="#/u/${c.userId}">${Api.user(c.userId).name}</a>`)}</span>` : ''}</div>
       ${forkNote}
+      ${isOwner && active ? syncCallout(p) : ''}
     </div>
     <div class="proj-actions">
       ${isOwner && active && p.parentId && !p.deleted ? html`<a class="btn" href="#/p/${p.id}/merge">${icon('GitPullRequest', 15)}반영 요청</a>` : ''}
@@ -471,14 +525,18 @@ function renderTree(rootId, currentId, { compact = false, skipRoot = false } = {
   const staff = Api.isStaff(Api.me());
   const node = (x) => {
     const hiddenForMe = x.hidden && !staff;
+    const goneForMe = hiddenForMe || (x.deleted && !staff);
     const label = hiddenForMe ? html`<span class="tname gone">숨김 처리된 프로젝트</span>`
-      : x.deleted && !staff ? html`<span class="tname gone">삭제됨 · <s>${x.title}</s></span>`
+      : x.deleted && !staff ? html`<span class="tname gone">삭제된 프로젝트</span>`
       : html`<a class="tname" href="#/p/${x.id}">${x.title}</a>`;
     const ch = kids[x.id] || [];
-    const owner = !hiddenForMe && x.ownerId ? Api.user(x.ownerId) : null;
+    const owner = !goneForMe && x.ownerId ? Api.user(x.ownerId) : null;
+    const st = !goneForMe && x.parentId && !compact ? forkLineStats(x) : null;
     return html`<li><div class="tnode ${x.parentId ? '' : 'is-root'} ${x.id === currentId ? 'current' : ''}" ${x.id === currentId ? raw('aria-current="true"') : ''}>
       <span class="tdot" aria-hidden="true"></span>${label}
       ${owner ? html`<span class="tmeta">${owner.name}${x.generation != null ? ` · ${x.generation}기` : ''} · ${fmtDate(x.createdAt).slice(0, 10)}</span>` : ''}
+      ${!goneForMe ? kindBadge(x) : ''}
+      ${st ? html`<span class="tstat num" title="원본 대비 바꾼 줄 (추가 / 삭제)">${st.plus || st.minus ? html`<span class="plus">+${st.plus}</span> <span class="minus">−${st.minus}</span>` : html`<span class="faint">바꾼 줄 없음</span>`}</span>` : ''}
       ${!x.parentId && !compact ? html`<span class="badge badge-root">원본</span>` : ''}
       ${x.deleted && staff ? html`<span class="badge badge-danger">삭제됨</span>` : ''}
       ${x.hidden && staff ? html`<span class="badge badge-warn">숨김</span>` : ''}
@@ -777,22 +835,105 @@ function buildHtmlDoc(files, entry) {
 }
 
 /* ---------- 수정본 만들기 ---------- */
-function viewFork(id) {
+function viewFork(id, q = {}) {
   const p = Api.getProject(id);
   const c = Api.forkCheck(p);
   if (!c.ok) throw new Error(c.reason);
   const root = Api.rawProject(p.rootId);
+  // 차시 과제로 시작: 이 프로젝트가 그 차시의 시작 코드일 때만
+  const sess = q.session ? Api.sessionById(q.session) : null;
+  const asTask = !!sess && sess.starterProjectId === p.id && !c.needsApproval && !Api.isPastYear(sess.year);
+  const me = Api.me();
   return html`
   <div class="eyebrow"><a href="#/">프로젝트</a>${icon('ChevronRight', 13)}<a href="#/p/${p.id}">${p.title}</a>${icon('ChevronRight', 13)}<span>${c.needsApproval ? '수정본 요청' : '수정본 만들기'}</span></div>
-  ${pageHeader(c.needsApproval ? '수정본 만들기 요청' : '수정본 만들기',
+  ${pageHeader(asTask ? `${sess.no}차시 과제 시작하기` : c.needsApproval ? '수정본 만들기 요청' : '수정본 만들기',
     `「${p.title}」의 최신 버전을 복사해 내 프로젝트를 만듭니다. 새 프로젝트는 원본 아래에 이어지고, 최초 원작자(${Api.user(root.ownerId).name})가 자동으로 표기됩니다.`)}
   <div class="narrow stack">
     ${c.needsApproval ? html`<div class="callout callout-warn">${icon('ShieldCheck')}<div>원작자가 <b>승인 필요</b>로 설정한 프로젝트입니다. 요청을 보내면 원작자가 승인한 뒤 수정본이 만들어집니다.</div></div>` : ''}
-    <form data-form="${c.needsApproval ? 'forkRequest' : 'fork'}" data-id="${p.id}" class="stack">
-      <label class="field"><span>수정본 제목</span><input name="title" value="${p.title} 수정본" required maxlength="100"></label>
+    ${asTask ? html`<div class="callout">${icon('CalendarDays')}<div>만들어진 수정본은 <b>${sess.year}년 ${sess.no}차시</b>에 자동으로 연결되어 과제 제출로 집계됩니다.</div></div>` : ''}
+    <form data-form="${c.needsApproval ? 'forkRequest' : 'fork'}" data-id="${p.id}" data-session="${asTask ? sess.id : ''}" class="stack">
+      <label class="field"><span>수정본 제목</span><input name="title" value="${asTask ? `${p.title} - ${me.name}` : `${p.title} 수정본`}" required maxlength="100"></label>
+      ${asTask ? '' : kindSelect()}
       <label class="field"><span>${c.needsApproval ? '요청 메시지' : '설명'}</span><textarea name="description" rows="3" placeholder="${c.needsApproval ? '무엇을 바꾸고 싶은지 적어 주세요' : '어떤 점을 발전시킬 예정인가요?'}"></textarea></label>
       <div class="form-footer"><a class="btn btn-tertiary" href="#/p/${p.id}">취소</a><button class="btn btn-primary">${icon('GitFork', 15)}${c.needsApproval ? '요청 보내기' : '수정본 만들기'}</button></div>
     </form></div>`;
+}
+
+/* ---------- [v2.3] 원본 업데이트 가져오기 ---------- */
+function syncCallout(p) {
+  const up = parentUpdateOf(p);
+  if (!up) return '';
+  return html`<div class="callout callout-info sync-callout">${icon('RefreshCw')}<div>원본 「${up.parent.title}」에 ${up.count ? `확인하지 않은 새 버전 ${up.count}개가` : '새 버전이'} 있습니다.
+    <a class="inline-link" href="#/p/${p.id}/sync">바뀐 내용 보고 가져오기</a></div></div>`;
+}
+/** 확인한 원본 버전(base) → 원본 최신(theirs) 사이에 바뀐 파일과, 내 코드(mine)의 상태 */
+function syncRows(baseFiles, theirsFiles, mineFiles) {
+  const B = baseFiles ? new Map(baseFiles.map((f) => [f.path, f.content])) : null;
+  const T = new Map(theirsFiles.map((f) => [f.path, f.content]));
+  const M = new Map(mineFiles.map((f) => [f.path, f.content]));
+  const paths = [...new Set([...(B ? B.keys() : []), ...T.keys(), ...M.keys()])].sort();
+  const rows = [];
+  for (const path of paths) {
+    const b = B ? B.get(path) : undefined, t = T.get(path), m = M.get(path);
+    const parentChanged = B ? b !== t : t !== m;
+    if (!parentChanged || t === m) continue; // 원본이 안 바뀌었거나, 이미 내 코드와 같으면 할 일이 없다
+    const mineChanged = B ? m !== b : true;   // 확인한 버전을 모르면 충돌로 보고 내 것을 지킨다
+    const kind = t === undefined ? 'removed' : (B ? b === undefined : m === undefined) ? 'added' : 'modified';
+    rows.push({ path, base: b ?? '', theirs: t, mine: m, kind, conflict: mineChanged });
+  }
+  return rows;
+}
+function viewSync(id) {
+  const p = Api.getProject(id);
+  const u = Api.me();
+  if (p.deleted) throw new Error('삭제된 프로젝트입니다.');
+  if (!p.parentId) throw new Error('원본이 없는 프로젝트입니다.');
+  if (p.ownerId !== u.id || u.status !== 'active') throw new Error('수정본 작성자만 원본의 변경을 가져올 수 있습니다.');
+  const parent = Api.rawProject(p.parentId);
+  const top = html`<div class="eyebrow"><a href="#/">프로젝트</a>${icon('ChevronRight', 13)}<a href="#/p/${p.id}">${p.title}</a>${icon('ChevronRight', 13)}<span>원본 변경 가져오기</span></div>`;
+  if (!parent || parent.deleted || !Api.canSee(parent)) {
+    return html`${top}${pageHeader('원본 변경 가져오기')}<div class="callout callout-warn">${icon('TriangleAlert')}<div>원본이 삭제되었거나 숨김 처리되어 가져올 수 없습니다. 내 수정본은 그대로 남습니다.</div></div>`;
+  }
+  const up = parentUpdateOf(p);
+  if (!up) {
+    return html`${top}${pageHeader('원본 변경 가져오기', `원본 「${parent.title}」`)}
+      ${empty('원본의 최신 버전까지 모두 확인했습니다', '원본에 새 버전이 올라오면 알림으로 알려 드립니다.', html`<a class="btn btn-sm" href="#/p/${p.id}">내 수정본으로</a>`)}`;
+  }
+  const baseV = versionOrNull(up.base);
+  const theirs = Api.getVersion(up.head);
+  const mine = Api.headOf(p);
+  const rows = syncRows(baseV ? baseV.files : null, theirs.files, mine.files);
+  const KIND = { modified: ['원본에서 수정', 'badge'], added: ['원본에 추가', 'badge-ok'], removed: ['원본에서 삭제', 'badge-danger'] };
+  const parentVs = Api.versionsOf(parent.id);
+  const newer = parentVs.slice(0, up.count ?? parentVs.length).filter((v) => v.id !== up.base);
+  return html`${top}
+  ${pageHeader('원본 변경 가져오기', `원본 「${parent.title}」에 올라온 새 버전의 변경을 파일별로 골라 내 수정본에 가져옵니다. 자동 병합은 하지 않습니다.`)}
+  <div class="narrow stack">
+    ${newer.length ? html`<section><div class="section-head"><h2>확인하지 않은 원본 버전<span class="count">${newer.length}</span></h2></div>
+      <div>${newer.map((v) => html`<div class="vrow"><div class="grow"><div class="vmsg">${v.message}</div>
+        <div class="meta" style="margin-top:4px">${userChip(Api.user(v.authorId))}<span>${fmtDate(v.createdAt)}</span></div></div></div>`)}</div></section>` : ''}
+    ${!baseV ? html`<div class="callout callout-warn">${icon('TriangleAlert')}<div>어느 원본 버전에서 시작했는지 알 수 없어, 내 코드와 다른 파일은 모두 "내 것 유지"로 골라 두었습니다.</div></div>` : ''}
+    ${rows.length ? html`<form data-form="syncParent" data-id="${p.id}" data-ver="${up.head}" class="stack">
+      ${rows.map((r, i) => html`<div class="panel diff-file sync-file">
+        <input type="hidden" name="path" value="${r.path}">
+        <div class="panel-head"><span class="title ellipsis">${fileIcon(r.path)}${r.path}<span class="badge ${KIND[r.kind][1]}">${KIND[r.kind][0]}</span>${r.conflict ? html`<span class="badge badge-warn" title="내 수정본에서도 이 파일을 바꿨습니다">${icon('TriangleAlert', 12)}내 코드도 바뀜</span>` : ''}</span></div>
+        <fieldset class="sync-choice"><legend class="sr-only">${r.path} 처리 방법</legend>
+          <label><input type="radio" name="c${i}" value="take" ${r.conflict ? '' : raw('checked')}>${r.kind === 'removed' ? '원본처럼 삭제' : '원본 것으로 바꾸기'}</label>
+          <label><input type="radio" name="c${i}" value="keep" ${r.conflict ? raw('checked') : ''}>${r.mine === undefined ? '가져오지 않기' : '내 것 유지'}</label>
+        </fieldset>
+        ${r.conflict ? html`<p class="faint xs sync-warn">${r.mine === undefined ? '내가 지운 파일입니다. 원본 것으로 바꾸면 원본 최신 내용으로 다시 생깁니다.'
+          : r.theirs === undefined ? '원본에서는 지웠지만 내 수정본에서 고친 파일입니다. 원본처럼 삭제하면 내가 고친 내용도 사라집니다.'
+          : '원본 것으로 바꾸면 이 파일에서 내가 고친 내용이 사라집니다. 아래 "내 코드와 비교"를 보고 필요한 부분은 가져온 뒤 직접 다시 고치세요.'}</p>` : ''}
+        <div class="sync-diff-label xs faint">원본에서 바뀐 내용</div>
+        ${diffTable(sideBySide(diffLines(r.base, r.theirs ?? '')))}
+        ${r.conflict && r.mine !== undefined ? html`<details class="sync-mine"><summary class="xs">내 코드와 비교 (왼쪽: 내 코드 · 오른쪽: 원본 최신)</summary>${diffTable(sideBySide(diffLines(r.mine, r.theirs ?? '')))}</details>` : ''}
+      </div>`)}
+      <label class="field"><span>변경 설명</span><input name="message" maxlength="500" value="원본 「${parent.title}」의 변경 가져오기"></label>
+      <div class="form-footer"><button type="button" class="btn btn-tertiary" data-act="syncAck" data-id="${p.id}" data-v="${up.head}">가져오지 않고 확인만 하기</button>
+        <button class="btn btn-primary">${icon('Download', 15)}선택한 대로 가져오기</button></div>
+    </form>` : html`${empty('원본의 변경이 이미 내 코드에 들어 있습니다', '확인만 하면 알림이 다시 뜨지 않습니다.')}
+      <div class="form-footer"><button class="btn btn-primary" data-act="syncAck" data-id="${p.id}" data-v="${up.head}">${icon('Check', 15)}확인했습니다</button></div>`}
+  </div>`;
 }
 
 /* ---------- 파일 편집기 (새 프로젝트 · 새 버전 공용) ---------- */
@@ -1051,7 +1192,7 @@ const AUDIT_LABEL = {
   'owner.transfer_proposed': '최고 관리자 이양 제안', 'owner.transferred': '최고 관리자 이양 완료', 'owner.transfer_cancelled': '최고 관리자 이양 취소',
   'account.invited': '계정 사전 등록', 'account.linked': '계정 연결', 'account.merged': '계정 병합', 'account.unlinked': '계정 연결 해제',
   'settings.updated': '설정 변경', 'project.deleted': '프로젝트 삭제(운영진)', 'project.hidden': '프로젝트 숨김', 'project.unhidden': '프로젝트 숨김 해제',
-  'report.resolved': '신고 처리', 'session.updated_past': '지난 연도 차시 수정', 'session.link_past': '지난 연도 차시 연결',
+  'report.resolved': '신고 처리', 'session.updated_past': '지난 연도 차시 수정', 'session.link_past': '지난 연도 차시 연결', 'session.starter_past': '지난 연도 과제 시작 코드 변경',
   'session.unlink_past': '지난 연도 차시 연결 해제', 'membership.updated_past': '지난 연도 명단 수정',
   'team.past_edit': '지난 연도 팀 프로젝트 수정', 'team.status': '팀 상태 변경(운영진)', 'team.leader_changed': '팀장 변경(운영진)', 'team.published': '팀 프로젝트 게시',
   'team.credits_edited': '게시 후 제작자 표시 수정', 'team.session_link_past': '팀 지난 연도 차시 연결', 'team.session_unlink_past': '팀 지난 연도 차시 연결 해제',
@@ -1431,6 +1572,7 @@ function viewSession(yearStr, noStr, q) {
     <label class="field" style="max-width:220px"><span>날짜</span><input name="heldOn" type="date" value="${s.heldOn || ''}"></label>
     <label class="field"><span>설명</span><textarea name="description" rows="3" maxlength="1000">${s.description}</textarea></label>
     <div class="row"><button class="btn btn-primary">저장</button><a class="btn btn-tertiary" href="${base}">취소</a></div></form>` : ''}
+  ${starterSection(s, canEdit)}
   <form class="toolbar" data-form="sessionSearch" data-base="${base}" role="search">
     <label class="input-icon search-field"><span class="sr-only">차시 안에서 검색</span>${icon('Search', 15)}<input type="search" name="q" value="${q.q || ''}" placeholder="제목, 설명, 제작자 검색"></label>
     <label><span class="sr-only">제작자</span><select name="author" data-change="submitForm"><option value="">모든 제작자</option>
@@ -1452,6 +1594,51 @@ function viewSession(yearStr, noStr, q) {
       <div class="item-side">${fmtDate(t.createdAt).slice(0, 10)}</div></div>`)}</div></section>` : ''}
   ${postsHere.length ? html`<section class="section"><div class="section-head"><h2>동아리 게시물<span class="count">${postsHere.length}</span></h2></div>
     <div class="post-list">${postsHere.map(postRow)}</div></section>` : ''}`;
+}
+/** [v2.3] 차시 과제 시작 코드와 제출 현황 */
+function starterSection(s, canEdit) {
+  const me = Api.me();
+  const staff = isStaff(me);
+  const past = Api.isPastYear(s.year);
+  const starter = s.starterProjectId ? Api.rawProject(s.starterProjectId) : null;
+  if (!starter && !canEdit) return '';
+  const usable = !!starter && !starter.deleted && Api.canSee(starter);
+  // 제출 = 이 차시에 연결된 프로젝트 중 시작 코드에서 이어진 수정본 (몇 단계 아래든)
+  const subs = usable ? Api.projectsOfSession(s.id).filter((p) => p.id !== starter.id && Api.lineage(p).some((x) => x.id === starter.id)) : [];
+  const done = new Set(subs.map((p) => p.ownerId));
+  const targets = usable ? [...new Set(Api.membershipOf(s.year).filter((m) => (m.status || 'active') === 'active').map((m) => m.memberId))]
+    .filter((id) => id !== starter.ownerId && Api.user(id).status !== 'deleted') : [];
+  const doneN = targets.filter((id) => done.has(id)).length;
+  const missing = targets.filter((id) => !done.has(id)).map((id) => Api.user(id)).sort((a, b) => a.name.localeCompare(b.name));
+  const mine = subs.filter((p) => p.ownerId === me.id);
+  const fc = usable ? Api.forkCheck(starter, me) : { ok: false };
+  const canStart = usable && !past && me.status === 'active' && starter.ownerId !== me.id && !mine.length && fc.ok && !fc.needsApproval;
+  const pct = targets.length ? Math.round((doneN / targets.length) * 100) : 0;
+  const pickable = canEdit ? Api.listProjects({}).filter((p) => p.permission === 'free')
+    .sort((a, b) => Number(isStaff(Api.user(b.ownerId))) - Number(isStaff(Api.user(a.ownerId))) || b.updatedAt.localeCompare(a.updatedAt)).slice(0, 200) : [];
+  return html`<section class="section starter-box">
+    <div class="section-head"><h2>${icon('Flag', 16)}과제 시작 코드</h2>${usable && targets.length ? html`<span class="faint small">제출 <b>${doneN}</b> / ${targets.length}명</span>` : ''}</div>
+    ${usable ? html`<div class="item"><div class="item-main">
+        <div class="item-title"><a href="#/p/${starter.id}">${starter.title}</a>${typeBadge(starter)}</div>
+        <div class="item-sub">${Api.user(starter.ownerId).name} · 이 프로젝트의 수정본을 만들면 이 차시에 자동으로 연결되어 제출로 집계됩니다.</div>
+        ${targets.length ? html`<div class="starter-progress" role="img" aria-label="제출 ${doneN}명, 전체 ${targets.length}명"><span class="bar-track"><span style="width:${pct}%"></span></span></div>` : ''}
+      </div><div class="item-side">
+        ${mine.length ? html`<span class="small">내 제출물 ${mine.map((p, i) => html`${i ? ', ' : ''}<a class="link" href="#/p/${p.id}">${p.title}</a>`)}</span>`
+          : canStart ? html`<a class="btn btn-primary btn-sm" href="#/p/${starter.id}/fork?session=${s.id}">${icon('GitFork', 14)}수정본으로 과제 시작</a>`
+          : me.status === 'active' && starter.ownerId !== me.id && !past && !fc.ok && fc.reason ? html`<span class="faint xs">${fc.reason}</span>` : ''}
+      </div></div>
+      ${staff && missing.length ? html`<details class="starter-missing"><summary class="small muted">아직 제출하지 않은 부원 ${missing.length}명</summary>
+        <p class="small">${missing.map((x, i) => html`${i ? ', ' : ''}<a class="link" href="#/member/${x.id}">${x.name}</a>`)}</p></details>` : ''}`
+    : starter ? html`<p class="faint small">시작 코드로 지정한 프로젝트를 볼 수 없습니다(삭제 또는 숨김 처리됨).${canEdit ? ' 다른 프로젝트로 바꾸거나 해제하세요.' : ''}</p>`
+    : html`<p class="faint small" style="margin:-4px 0 8px">운영진이 시작 코드를 지정하면 부원이 그 수정본으로 과제를 시작하고, 제출 현황이 여기에 모입니다.</p>`}
+    ${canEdit ? html`<div class="row starter-pick">
+      <label class="grow"><span class="sr-only">시작 코드로 쓸 프로젝트</span><select id="starterPick">
+        <option value="">시작 코드로 쓸 프로젝트 고르기 ("수정 자유"만)</option>
+        ${pickable.map((p) => html`<option value="${p.id}" ${p.id === s.starterProjectId ? raw('selected') : ''}>${p.title} · ${Api.user(p.ownerId).name}</option>`)}</select></label>
+      <button class="btn btn-sm" data-act="setStarter" data-id="${s.id}">${starter ? '바꾸기' : '지정'}</button>
+      ${starter ? html`<button class="btn btn-sm btn-tertiary" data-act="setStarter" data-id="${s.id}" data-v="clear">해제</button>` : ''}
+    </div>` : ''}
+  </section>`;
 }
 /** 프로젝트 화면의 [차시] 탭: 이 프로젝트가 연결된 차시와, 연결·해제 */
 function tabSessions(p) {
@@ -2061,6 +2248,19 @@ const Actions = {
     await Api.deleteProject(p.id); toast('삭제했습니다.', 'ok'); go(Api.isStaff(Api.me()) ? `#/p/${p.id}/tree` : '#/');
   },
   async delComment(el) { if (confirm('댓글을 삭제할까요?')) { await Api.deleteComment(el.dataset.id); render(); } },
+  async syncAck(el) {
+    if (!confirm('원본의 변경을 가져오지 않고, 지금 원본 버전까지 확인한 것으로 표시할까요?')) return;
+    await Api.syncFromParent(el.dataset.id, el.dataset.v, null);
+    toast('확인했습니다. 원본에 새 버전이 올라오면 다시 알려 드립니다.', 'ok'); go(`#/p/${el.dataset.id}`);
+  },
+  async setStarter(el) {
+    const sel = document.getElementById('starterPick');
+    const pid = el.dataset.v === 'clear' ? null : sel?.value || null;
+    if (el.dataset.v !== 'clear' && !pid) throw new Error('시작 코드로 쓸 프로젝트를 고르세요.');
+    if (el.dataset.v === 'clear' && !confirm('이 차시의 시작 코드를 해제할까요? 이미 만든 과제 수정본은 그대로 남습니다.')) return;
+    await Api.setSessionStarter(el.dataset.id, pid); render();
+    toast(pid ? '시작 코드를 지정했습니다. 활동 중인 부원에게 알림을 보냈습니다.' : '시작 코드를 해제했습니다.', 'ok');
+  },
   async forkReq(el) {
     const ok = el.dataset.v === '1';
     if (!confirm(ok ? '요청을 승인하고 수정본을 만들어 줄까요?' : '요청을 거절할까요?')) return;
@@ -2201,11 +2401,12 @@ const Forms = {
   compare(f, fd) { go(`#/p/${f.dataset.id}/compare?a=${fd.get('a')}&b=${fd.get('b')}`); },
   async createMR(f, fd) { await Api.createMergeRequest(f.dataset.id, fd.get('message')); render(); toast('반영 요청을 보냈습니다.', 'ok'); },
   async fork(f, fd) {
-    const p = await Api.forkProject(f.dataset.id, { title: fd.get('title'), description: fd.get('description') });
-    toast('수정본을 만들었습니다. 이제 자유롭게 고쳐 보세요!', 'ok'); go(`#/p/${p.id}`);
+    const sessionId = f.dataset.session || null;
+    const p = await Api.forkProject(f.dataset.id, { title: fd.get('title'), description: fd.get('description'), kind: fd.get('kind') || null, sessionId });
+    toast(sessionId ? '과제를 시작했습니다. 차시에 자동으로 연결되었습니다.' : '수정본을 만들었습니다. 이제 자유롭게 고쳐 보세요!', 'ok'); go(`#/p/${p.id}`);
   },
   async forkRequest(f, fd) {
-    await Api.requestFork(f.dataset.id, { title: fd.get('title'), message: fd.get('description') });
+    await Api.requestFork(f.dataset.id, { title: fd.get('title'), message: fd.get('description'), kind: fd.get('kind') || null });
     toast('수정본 요청을 보냈습니다. 원작자가 승인하면 알림이 옵니다.', 'ok'); go(`#/p/${f.dataset.id}`);
   },
   async newProject(f, fd) {
@@ -2245,6 +2446,21 @@ const Forms = {
     const t = Api.user(target); const pe = Api.user(f.dataset.id);
     if (!confirm(`${pe.name}(${pe.email}) 계정을 기존 회원 ${t.name}에 연결할까요?\n빈 대기 회원은 정리되며, 이후 이 계정으로 로그인하면 ${t.name} 회원으로 들어갑니다.`)) return;
     await Api.linkAccount(f.dataset.id, target); render(); toast('계정을 기존 회원에 연결했습니다.', 'ok');
+  },
+  async syncParent(f, fd) {
+    const p = Api.getProject(f.dataset.id);
+    const theirs = new Map(Api.getVersion(f.dataset.ver).files.map((x) => [x.path, x.content]));
+    const files = Api.headOf(p).files.map((x) => ({ path: x.path, content: x.content }));
+    let taken = 0;
+    fd.getAll('path').forEach((path, i) => {
+      if (fd.get('c' + i) !== 'take') return;
+      taken++;
+      const idx = files.findIndex((x) => x.path === path);
+      if (!theirs.has(path)) { if (idx >= 0) files.splice(idx, 1); return; }
+      if (idx >= 0) files[idx] = { path, content: theirs.get(path) }; else files.push({ path, content: theirs.get(path) });
+    });
+    const vid = await Api.syncFromParent(p.id, f.dataset.ver, taken ? files : null, fd.get('message'));
+    toast(vid ? `원본의 변경 ${taken}개 파일을 가져와 새 버전을 만들었습니다.` : '가져올 파일 없이 확인만 했습니다.', 'ok'); go(`#/p/${p.id}`);
   },
   async session(f, fd) {
     await Api.updateSession(f.dataset.id, { title: fd.get('title'), heldOn: fd.get('heldOn'), description: fd.get('description') });

@@ -734,3 +734,24 @@ a.tag:hover { color: var(--accent-text); text-decoration: underline; }
   .toolbar select, .toolbar .search-field { max-width: 100%; }
   .stat-tabs { overflow-x: auto; }
 }
+
+/* ---------- [v2.3] 수정 종류 · 바꾼 줄 · 원본 업데이트 · 차시 과제 ---------- */
+.badge-kind { color: var(--text-2); background: var(--bg-subtle); }
+.tnode .tstat { font-size: var(--fs-xs); white-space: nowrap; }
+.tnode .tstat .plus, .tnode .tstat .minus { font-weight: 500; }
+.callout-info { background: var(--accent-soft); border-color: #f4cdbf; color: var(--accent-text); }
+.callout-info > .i { color: var(--accent); }
+.sync-callout { margin-top: 10px; }
+.sync-file .sync-choice { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; padding: 10px 14px 4px; border: 0; }
+.sync-file .sync-choice label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); cursor: pointer; }
+.sync-file .sync-warn { margin: 4px 14px 0; }
+.sync-file .sync-diff-label { padding: 8px 14px 4px; }
+.sync-file .sync-mine { padding: 4px 14px 10px; }
+.sync-file .sync-mine summary { cursor: pointer; color: var(--text-2); margin: 4px 0; }
+.starter-box .section-head h2 { display: inline-flex; align-items: center; gap: 6px; }
+.starter-progress { margin-top: 8px; max-width: 320px; }
+.starter-progress .bar-track > span { background: var(--accent); }
+.starter-missing { margin-top: 8px; }
+.starter-missing summary { cursor: pointer; }
+.starter-pick { margin-top: 10px; gap: 8px; align-items: center; }
+.starter-pick select { width: 100%; min-width: 0; }
