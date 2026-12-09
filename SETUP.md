@@ -90,6 +90,7 @@ window.APP_CONFIG = {
 
 ## 현재 배포 상태 (POP-Hub)
 - 사이트 주소: https://shic0418.github.io/pop-hub/ (GitHub 저장소 `shic0418/pop-hub`의 `main` 브랜치를 GitHub Pages로 배포)
+- **스키마 적용**: Supabase SQL Editor 대신 GitHub → Actions → **apply-schema** → Run workflow(브랜치 선택, confirm 칸에 `apply`)로도 `supabase/schema.sql` 을 운영 DB 에 적용할 수 있습니다. backup 과 같은 `SUPABASE_DB_URL` 비밀값을 쓰고, 한 트랜잭션이라 오류가 나면 아무것도 바뀌지 않습니다. 적용 전에 backup 워크플로를 먼저 돌려 두세요.
 - 코드를 고친 뒤 `git push` 하면 1~2분 뒤 자동으로 반영됩니다. 화면이 예전 그대로면 Ctrl+Shift+R로 새로고침하세요.
 - Supabase **Site URL**: 위 사이트 주소 / **Redirect URLs**: 사이트 주소와 `http://localhost:5173/**`
 - Google 로그인 앱: **프로덕션(게시됨)** 상태. 홈페이지·개인정보처리방침(`privacy.html`)·승인된 도메인(`shic0418.github.io`) 등록됨
