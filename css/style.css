@@ -555,9 +555,6 @@ body.busy, body.busy * { cursor: progress !important; }
   .prow .c-updated { grid-column: 2; grid-row: 1; }
   .prow .c-forks { grid-column: 1; grid-row: 2; justify-self: start; }
   .proj-head { flex-direction: column; }
-  .code-browser, .editor { grid-template-columns: 1fr; }
-  .file-side, .ed-side { border-right: 0; border-bottom: 1px solid var(--line); }
-  .ftree, .ed-list { max-height: 200px; overflow-y: auto; }
   .compare-form { grid-template-columns: 1fr; }
   .compare-form .arrow { display: none; }
   .field-row { grid-template-columns: 1fr; }
@@ -769,3 +766,45 @@ a.tag:hover { color: var(--accent-text); text-decoration: underline; }
 /* 폼이 다시 그려져 사라졌을 때 화면 아래에 띄운다 */
 .upload-progress.is-floating { position: fixed; right: 20px; bottom: 20px; z-index: 90; width: min(360px, calc(100vw - 24px)); margin: 0; background: var(--bg); box-shadow: 0 4px 12px rgba(20,20,22,.08); }
 @media (max-width: 480px) { .upload-progress.is-floating { right: 12px; left: 12px; width: auto; bottom: 72px; } }
+
+/* ---------- v2.4 태블릿·터치 화면 ---------- */
+/* 태블릿 세로(641~1024px): 파일 목록을 좁혀 코드 보기·편집기를 좌우 2단으로 유지 */
+@media (max-width: 1024px) {
+  .code-browser { grid-template-columns: 200px minmax(0, 1fr); }
+  .editor { grid-template-columns: 210px minmax(0, 1fr); }
+  /* 검색·필터 줄: 검색창은 한 줄을 다 쓰고, 필터와 검색 버튼은 다음 줄에 고르게 */
+  .toolbar .input-icon { flex: 1 1 100%; max-width: none; }
+  .toolbar > label:not(.input-icon) { flex: 1 1 140px; min-width: 0; }
+  .toolbar > label:not(.input-icon) select { width: 100%; min-width: 0; }
+}
+@media (max-width: 640px) {
+  .code-browser, .editor { grid-template-columns: 1fr; }
+  .file-side, .ed-side { border-right: 0; border-bottom: 1px solid var(--line); }
+  .ftree, .ed-list { max-height: 200px; overflow-y: auto; }
+}
+/* 손가락으로 누르는 화면(태블릿·휴대폰): 누르는 곳을 키운다. 마우스 화면은 그대로 */
+@media (pointer: coarse) {
+  .btn { height: 40px; padding: 0 14px; }
+  .btn-sm { height: 36px; padding: 0 12px; }
+  .btn-lg { height: 44px; }
+  .btn-icon { width: 40px; }
+  .btn-icon.btn-sm { width: 36px; }
+  .icon-btn { width: 44px; height: 44px; }
+  .user-trigger { height: 44px; }
+  /* 입력칸: 16px 미만이면 휴대폰 브라우저가 누를 때 화면을 확대한다 */
+  .input, input[type=text], input[type=email], input[type=number], input[type=search], input:not([type]), select { height: 42px; font-size: 16px; }
+  textarea { font-size: 16px; }
+  input[type=checkbox], input[type=radio] { width: 20px; height: 20px; }
+  .tabs a { padding: 13px 14px; }
+  .segmented span { height: 36px; padding: 0 14px; }
+  .dropdown-menu a, .dropdown-menu button { min-height: 44px; padding: 10px 12px; font-size: var(--fs-md); }
+  .ftree a, .ftree .fdir { height: 40px; }
+  .ed-file { height: 40px; }
+  .ed-tools { display: flex; }
+  .ed-tools button { width: 36px; height: 36px; padding: 0; align-items: center; justify-content: center; }
+  .cb-select { height: 40px; }
+  .gen-index button { height: 40px; }
+  .text-btn { padding: 8px 4px; }
+}
+/* 휴대폰: 커진 상단 버튼 때문에 동아리 이름이 잘리지 않도록 간격을 줄인다 */
+@media (pointer: coarse) and (max-width: 480px) { .topbar-in { gap: 8px; } .nav-right { gap: 2px; } }
