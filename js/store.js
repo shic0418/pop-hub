@@ -438,6 +438,9 @@ const Api = (() => {
       const s = D().sessions.find((x) => x.id === sessionId) || fail('차시가 없습니다.');
       if (s.starterProjectId !== src.id) fail('이 차시의 시작 코드가 아닙니다.');
       if (isPastYear(s.year)) fail('지난 연도 차시에는 과제를 시작할 수 없습니다.');
+      if (D().projectSessions.some((x) => x.sessionId === sessionId && D().projects.some((p) => p.id === x.projectId && p.ownerId === u.id && p.parentId === src.id && !p.deleted))) {
+        fail('이미 이 차시 과제를 시작했습니다. 내 수정본에서 이어서 작업하세요.');
+      }
     }
     const p = doFork(src, u, title, description, String(kind || '').trim() || (sessionId ? 'assignment' : null));
     if (sessionId) D().projectSessions.push({ projectId: p.id, sessionId, linkedBy: u.id });
@@ -515,7 +518,7 @@ const Api = (() => {
     if (p.ownerId !== u.id) audit('project.deleted', p.ownerId, { project: id, title: p.title });
     D().mergeRequests.filter((m) => m.status === 'pending' && (m.fromProjectId === id || m.toProjectId === id)).forEach((m) => { m.status = 'closed'; });
     D().forkRequests.filter((r) => r.status === 'pending' && r.projectId === id).forEach((r) => { r.status = 'closed'; });
-    childrenOf(id).forEach((c) => notify(c.ownerId, `「${c.title}」의 원본 「${p.title}」이 삭제되었습니다. 내 수정본은 그대로 남습니다.`, `#/p/${c.id}`));
+    childrenOf(id).forEach((c) => notify(c.ownerId, `「${c.title}」의 원본 프로젝트가 삭제되었습니다. 내 수정본은 그대로 남습니다.`, `#/p/${c.id}`));
     Store.save();
   }
   function setHidden(id, hidden, withDescendants = false) {

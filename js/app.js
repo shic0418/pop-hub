@@ -48,6 +48,13 @@ const permBadge = (p) => html`<span class="badge" title="${PERM_DESC[p.permissio
 const genText = (g) => (g != null ? `${g}기` : '기수 미지정');
 // 삭제된 프로젝트의 제목은 운영진에게만 보여 준다 (삭제한 내용이 계보·목록으로 다시 드러나지 않게)
 const deletedForMe = (p) => !!p && p.deleted && !Api.isStaff(Api.me());
+// 수정본의 첫 버전 설명에는 원본 제목이 들어 있으므로, 원본이 삭제됐으면 일반 부원에게는 제목을 빼고 보여 준다
+function vMsg(v) {
+  if (!v || !v.forkedFromVersionId) return v ? v.message : '';
+  const proj = Api.rawProject(v.projectId);
+  const src = proj && proj.parentId ? Api.rawProject(proj.parentId) : null;
+  return deletedForMe(src) ? '삭제된 원본에서 수정본 생성' : v.message;
+}
 function projTitle(p) {
   if (!p) return '(없음)';
   if (p.hidden && !Api.isStaff(Api.me())) return '(숨김 처리된 프로젝트)';
@@ -76,6 +83,30 @@ function syncBaseOf(p) {
 const versionOrNull = (id) => (id ? Store.db.versions.find((v) => v.id === id) || null : null);
 /** 수정본이 원본(확인한 버전) 대비 바꾼 줄 수. 버전은 바뀌지 않으므로 결과를 기억해 둔다. */
 const lineStatsCache = new Map();
+// 계보 트리는 수정본마다 줄 수를 세므로, 큰 파일은 정확한 비교(LCS) 대신 줄 개수 비교로 대략 센다
+const EXACT_DIFF_CELLS = 250000;
+function countChangedLines(aText, bText) {
+  const toLines = (t) => (t === '' ? [] : t.replace(/\n$/, '').split('\n'));
+  const a = toLines(aText), b = toLines(bText);
+  let s = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let ea = a.length, eb = b.length;
+  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const A = a.slice(s, ea), B = b.slice(s, eb);
+  if (A.length * B.length <= EXACT_DIFF_CELLS) {
+    let plus = 0, minus = 0;
+    diffLines(A.join('\n'), B.join('\n')).forEach((o) => { if (o.t === 'add') plus++; else if (o.t === 'del') minus++; });
+    // 한쪽이 비어 있으면 diffLines 가 빈 줄 하나를 세므로 바로잡는다
+    if (!A.length) minus = 0; if (!B.length) plus = 0;
+    return { plus, minus, approx: false };
+  }
+  const left = new Map();
+  A.forEach((x) => left.set(x, (left.get(x) || 0) + 1));
+  let plus = 0;
+  B.forEach((x) => { const n = left.get(x) || 0; if (n) left.set(x, n - 1); else plus++; });
+  let minus = 0; left.forEach((n) => { minus += n; });
+  return { plus, minus, approx: true };
+}
 // 파일의 줄 수 (끝의 줄바꿈 하나는 줄로 세지 않는다)
 const countLines = (s) => (s === '' ? 0 : s.replace(/\n$/, '').split('\n').length);
 function forkLineStats(p) {
@@ -86,14 +117,14 @@ function forkLineStats(p) {
   if (!base || !head) return null;
   const key = base.id + '|' + head.id;
   if (!lineStatsCache.has(key)) {
-    let plus = 0, minus = 0;
+    let plus = 0, minus = 0, approx = false;
     compareFileSets(base.files, head.files).forEach((f) => {
       if (f.status === 'same') return;
       if (f.status === 'added') { plus += countLines(f.b); return; }
       if (f.status === 'removed') { minus += countLines(f.a); return; }
-      diffLines(f.a, f.b).forEach((o) => { if (o.t === 'add') plus++; else if (o.t === 'del') minus++; });
+      const d = countChangedLines(f.a, f.b); plus += d.plus; minus += d.minus; approx = approx || d.approx;
     });
-    lineStatsCache.set(key, { plus, minus });
+    lineStatsCache.set(key, { plus, minus, approx });
   }
   return lineStatsCache.get(key);
 }
@@ -445,11 +476,11 @@ function tabCode(p, q) {
   ${!isHead ? html`<div class="callout callout-warn" style="margin-bottom:12px">${icon('History')}<div>과거 버전 <b>v${Api.versionNumber(v)}</b>을 보고 있습니다. <a class="inline-link" href="#/p/${p.id}">최신 버전으로 이동</a></div></div>` : ''}
   <div class="code-browser">
     <div class="cb-bar">
-      <div class="cb-commit">${userChip(Api.user(v.authorId))}<span class="cb-msg ellipsis">${v.message}</span></div>
+      <div class="cb-commit">${userChip(Api.user(v.authorId))}<span class="cb-msg ellipsis">${vMsg(v)}</span></div>
       <div class="cb-side">
         <span class="faint xs">${timeAgo(v.createdAt)}</span>
         <label><span class="sr-only">버전 선택</span><select class="cb-select" data-change="pickVersion" data-id="${p.id}">
-          ${versions.map((x, i) => html`<option value="${x.id}" ${x.id === v.id ? raw('selected') : ''}>v${versions.length - i}${x.id === p.headVersionId ? ' (최신)' : ''} · ${x.message.slice(0, 24)}</option>`)}
+          ${versions.map((x, i) => html`<option value="${x.id}" ${x.id === v.id ? raw('selected') : ''}>v${versions.length - i}${x.id === p.headVersionId ? ' (최신)' : ''} · ${vMsg(x).slice(0, 24)}</option>`)}
         </select></label>
         <a class="btn btn-sm btn-tertiary" href="#/p/${p.id}/versions">${icon('History', 14)}버전 ${versions.length}</a>
       </div>
@@ -536,7 +567,7 @@ function renderTree(rootId, currentId, { compact = false, skipRoot = false } = {
       <span class="tdot" aria-hidden="true"></span>${label}
       ${owner ? html`<span class="tmeta">${owner.name}${x.generation != null ? ` · ${x.generation}기` : ''} · ${fmtDate(x.createdAt).slice(0, 10)}</span>` : ''}
       ${!goneForMe ? kindBadge(x) : ''}
-      ${st ? html`<span class="tstat num" title="원본 대비 바꾼 줄 (추가 / 삭제)">${st.plus || st.minus ? html`<span class="plus">+${st.plus}</span> <span class="minus">−${st.minus}</span>` : html`<span class="faint">바꾼 줄 없음</span>`}</span>` : ''}
+      ${st ? html`<span class="tstat num" title="${st.approx ? '원본 대비 바꾼 줄, 큰 파일이 있어 대략 계산 (추가 / 삭제)' : '원본 대비 바꾼 줄 (추가 / 삭제)'}">${st.plus || st.minus ? html`${st.approx ? '약 ' : ''}<span class="plus">+${st.plus}</span> <span class="minus">−${st.minus}</span>` : html`<span class="faint">바꾼 줄 없음</span>`}</span>` : ''}
       ${!x.parentId && !compact ? html`<span class="badge badge-root">원본</span>` : ''}
       ${x.deleted && staff ? html`<span class="badge badge-danger">삭제됨</span>` : ''}
       ${x.hidden && staff ? html`<span class="badge badge-warn">숨김</span>` : ''}
@@ -564,7 +595,7 @@ function tabVersions(p) {
     const n = versions.length - i;
     return html`<div class="vrow">
       <div class="vnum">v${n}</div>
-      <div class="grow"><div class="vmsg">${v.message}${v.id === p.headVersionId ? html`<span class="badge badge-root">최신</span>` : ''}${v.mergeRequestId ? html`<span class="badge badge-ok">${icon('GitMerge', 12)}반영됨</span>` : ''}</div>
+      <div class="grow"><div class="vmsg">${vMsg(v)}${v.id === p.headVersionId ? html`<span class="badge badge-root">최신</span>` : ''}${v.mergeRequestId ? html`<span class="badge badge-ok">${icon('GitMerge', 12)}반영됨</span>` : ''}</div>
         <div class="meta" style="margin-top:4px">${userChip(Api.user(v.authorId))}<span>${fmtDate(v.createdAt)}</span><span>파일 ${v.files.length}개</span>${v.approvedBy ? html`<span>승인 ${Api.user(v.approvedBy).name}</span>` : ''}</div></div>
       <div class="vact"><a class="btn btn-sm" href="#/p/${p.id}?v=${v.id}">보기</a>
         ${prev ? html`<a class="btn btn-sm btn-tertiary" href="#/p/${p.id}/compare?a=${prev.id}&b=${v.id}">${icon('GitCompare', 14)}이전과 비교</a>` : ''}
@@ -579,7 +610,7 @@ function compareOptions(p) {
   const add = (proj, label) => {
     if (!proj || proj.deleted || !Api.canSee(proj)) return;
     const vs = Api.versionsOf(proj.id);
-    vs.forEach((v, i) => opts.push({ id: v.id, label: `${label} · ${proj.title} v${vs.length - i} · ${v.message.slice(0, 30)}` }));
+    vs.forEach((v, i) => opts.push({ id: v.id, label: `${label} · ${projTitle(proj)} v${vs.length - i} · ${vMsg(v).slice(0, 30)}` }));
   };
   add(p, '이 프로젝트');
   if (p.parentId) add(Api.rawProject(p.parentId), '원본');
@@ -602,7 +633,7 @@ function tabCompare(p, q) {
       <div style="margin-top:8px"><a class="btn btn-sm" href="#/p/${p.id}/compare?a=${versions[versions.length - 1].id}&b=${versions[0].id}">이 프로젝트의 첫 버전과 최신 버전 비교</a></div></div></div>`;
   }
   const opts = compareOptions(p);
-  [va, vb].forEach((v) => { if (!opts.some((o) => o.id === v.id)) { const pr = Api.rawProject(v.projectId); opts.push({ id: v.id, label: `${pr.title} v${Api.versionNumber(v)} · ${v.message.slice(0, 30)}` }); } });
+  [va, vb].forEach((v) => { if (!opts.some((o) => o.id === v.id)) { const pr = Api.rawProject(v.projectId); opts.push({ id: v.id, label: `${projTitle(pr)} v${Api.versionNumber(v)} · ${vMsg(v).slice(0, 30)}` }); } });
   const sel = (name, cur) => html`<select name="${name}">${opts.map((o) => html`<option value="${o.id}" ${o.id === cur ? raw('selected') : ''}>${o.label}</option>`)}</select>`;
   return html`
   <form class="compare-form" data-form="compare" data-id="${p.id}">
@@ -910,7 +941,7 @@ function viewSync(id) {
   ${pageHeader('원본 변경 가져오기', `원본 「${parent.title}」에 올라온 새 버전의 변경을 파일별로 골라 내 수정본에 가져옵니다. 자동 병합은 하지 않습니다.`)}
   <div class="narrow stack">
     ${newer.length ? html`<section><div class="section-head"><h2>확인하지 않은 원본 버전<span class="count">${newer.length}</span></h2></div>
-      <div>${newer.map((v) => html`<div class="vrow"><div class="grow"><div class="vmsg">${v.message}</div>
+      <div>${newer.map((v) => html`<div class="vrow"><div class="grow"><div class="vmsg">${vMsg(v)}</div>
         <div class="meta" style="margin-top:4px">${userChip(Api.user(v.authorId))}<span>${fmtDate(v.createdAt)}</span></div></div></div>`)}</div></section>` : ''}
     ${!baseV ? html`<div class="callout callout-warn">${icon('TriangleAlert')}<div>어느 원본 버전에서 시작했는지 알 수 없어, 내 코드와 다른 파일은 모두 "내 것 유지"로 골라 두었습니다.</div></div>` : ''}
     ${rows.length ? html`<form data-form="syncParent" data-id="${p.id}" data-ver="${up.head}" class="stack">
@@ -1616,6 +1647,8 @@ function starterSection(s, canEdit) {
   const pct = targets.length ? Math.round((doneN / targets.length) * 100) : 0;
   const pickable = canEdit ? Api.listProjects({}).filter((p) => p.permission === 'free')
     .sort((a, b) => Number(isStaff(Api.user(b.ownerId))) - Number(isStaff(Api.user(a.ownerId))) || b.updatedAt.localeCompare(a.updatedAt)).slice(0, 200) : [];
+  // 지금 시작 코드가 목록 200개 밖이어도 선택 상태가 보이도록 맨 앞에 넣는다
+  if (canEdit && usable && !pickable.some((p) => p.id === starter.id)) pickable.unshift(starter);
   return html`<section class="section starter-box">
     <div class="section-head"><h2>${icon('Flag', 16)}과제 시작 코드</h2>${usable && targets.length ? html`<span class="faint small">제출 <b>${doneN}</b> / ${targets.length}명</span>` : ''}</div>
     ${usable ? html`<div class="item"><div class="item-main">
@@ -1629,7 +1662,7 @@ function starterSection(s, canEdit) {
       </div></div>
       ${staff && missing.length ? html`<details class="starter-missing"><summary class="small muted">아직 제출하지 않은 부원 ${missing.length}명</summary>
         <p class="small">${missing.map((x, i) => html`${i ? ', ' : ''}<a class="link" href="#/member/${x.id}">${x.name}</a>`)}</p></details>` : ''}`
-    : starter ? html`<p class="faint small">시작 코드로 지정한 프로젝트를 볼 수 없습니다(삭제 또는 숨김 처리됨).${canEdit ? ' 다른 프로젝트로 바꾸거나 해제하세요.' : ''}</p>`
+    : starter ? html`<p class="faint small">${canEdit ? '시작 코드로 지정한 프로젝트를 볼 수 없습니다(삭제 또는 숨김 처리됨). 다른 프로젝트로 바꾸거나 해제하세요.' : '이 차시의 시작 코드를 지금은 쓸 수 없습니다. 운영진에게 문의하세요.'}</p>`
     : html`<p class="faint small" style="margin:-4px 0 8px">운영진이 시작 코드를 지정하면 부원이 그 수정본으로 과제를 시작하고, 제출 현황이 여기에 모입니다.</p>`}
     ${canEdit ? html`<div class="row starter-pick">
       <label class="grow"><span class="sr-only">시작 코드로 쓸 프로젝트</span><select id="starterPick">

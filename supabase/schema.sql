@@ -980,7 +980,7 @@ begin
   update merge_requests set status = 'closed' where status = 'pending' and (from_project_id = p_id or to_project_id = p_id);
   update fork_requests set status = 'closed' where status = 'pending' and project_id = p_id;
   for c in select id, owner_id, title from projects where parent_id = p_id and not deleted loop
-    perform private.notify(c.owner_id, format('「%s」의 원본 「%s」이 삭제되었습니다. 내 수정본은 그대로 남습니다.', c.title, p.title), '#/p/' || c.id);
+    perform private.notify(c.owner_id, format('「%s」의 원본 프로젝트가 삭제되었습니다. 내 수정본은 그대로 남습니다.', c.title), '#/p/' || c.id);
   end loop;
 end $$;
 
@@ -1024,6 +1024,10 @@ begin
     if s.id is null then raise exception '차시가 없습니다.'; end if;
     if s.starter_project_id is distinct from src.id then raise exception '이 차시의 시작 코드가 아닙니다.'; end if;
     if s.year <> private.year_of(now()) then raise exception '지난 연도 차시에는 과제를 시작할 수 없습니다.'; end if;
+    if exists (select 1 from project_sessions ps join projects p on p.id = ps.project_id
+                where ps.session_id = p_session and p.owner_id = u.id and p.parent_id = src.id and not p.deleted) then
+      raise exception '이미 이 차시 과제를 시작했습니다. 내 수정본에서 이어서 작업하세요.';
+    end if;
   end if;
   v_fork := private.do_fork(src, u, p_title, p_description, coalesce(nullif(trim(p_kind), ''), case when p_session is not null then 'assignment' end));
   if p_session is not null then
@@ -1275,13 +1279,15 @@ language sql security definer set search_path = public as $$
   update notifications set read = true where user_id = private.my_member_id() and not read
 $$;
 
--- 트리 뼈대: 숨김 프로젝트도 "자리"만은 알려 줘서 하위 수정본이 트리에서 끊기지 않게 한다
+-- 트리 뼈대: 숨김·삭제 프로젝트도 "자리"만은 알려 줘서 하위 수정본이 트리에서 끊기지 않게 한다
+-- [v2.3] 삭제된 자리를 숨김과 구분해 보여 주도록 deleted·deleted_at 을 더했다 (반환 형태가 바뀌어 다시 만든다)
+drop function if exists public.tree_skeleton();
 create or replace function public.tree_skeleton()
-returns table (id uuid, parent_id uuid, root_id uuid, created_at timestamptz)
+returns table (id uuid, parent_id uuid, root_id uuid, created_at timestamptz, deleted boolean, deleted_at timestamptz)
 language plpgsql stable security definer set search_path = public as $$
 begin
   if not private.is_reader() then return; end if;
-  return query select p.id, p.parent_id, p.root_id, p.created_at from projects p;
+  return query select p.id, p.parent_id, p.root_id, p.created_at, p.deleted, p.deleted_at from projects p;
 end $$;
 
 -- ---------------------------------------------------------------------
@@ -3207,7 +3213,9 @@ create policy read_profiles on public.profiles for select using (id = private.my
 drop policy if exists read_emails on public.member_emails;
 create policy read_emails on public.member_emails for select using (user_id = private.my_member_id() or private.is_staff());
 drop policy if exists read_projects on public.projects;
-create policy read_projects on public.projects for select using (private.can_see(id));
+-- [v2.3] 삭제된 프로젝트의 행(제목·설명)은 운영진과 작성자 본인만. 다른 부원은 tree_skeleton 의 자리 정보로만 안다.
+create policy read_projects on public.projects for select
+  using (private.can_see(id) and (not deleted or private.is_staff() or owner_id = private.my_member_id()));
 drop policy if exists read_versions on public.versions;
 create policy read_versions on public.versions for select using (private.can_read_code(project_id));
 drop policy if exists read_mrs on public.merge_requests;

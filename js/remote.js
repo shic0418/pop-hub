@@ -167,10 +167,10 @@ const Remote = (() => {
       db.membership = membership.map(mapMembership);
       db.projectSessions = projectSessions.map((r) => ({ projectId: r.project_id, sessionId: r.session_id, linkedBy: r.linked_by }));
       db.projects = projects.map(mapProject);
-      // 숨김 프로젝트는 자리만 남겨 하위 수정본이 트리에서 끊기지 않게 한다
+      // 숨김·삭제 프로젝트는 자리만 남겨 하위 수정본이 트리에서 끊기지 않게 한다 (삭제된 행은 운영진·작성자만 받는다)
       const known = new Set(db.projects.map((p) => p.id));
       for (const k of skeleton || []) {
-        if (!known.has(k.id)) db.projects.push({ id: k.id, parentId: k.parent_id, rootId: k.root_id, createdAt: ts(k.created_at), updatedAt: ts(k.created_at), title: '', description: '', ownerId: null, permission: 'view', generation: null, year: null, deleted: false, hidden: true, headVersionId: null });
+        if (!known.has(k.id)) db.projects.push({ id: k.id, parentId: k.parent_id, rootId: k.root_id, createdAt: ts(k.created_at), updatedAt: ts(k.created_at), title: '', description: '', ownerId: null, permission: 'view', generation: null, year: null, deleted: !!k.deleted, deletedAt: ts(k.deleted_at), hidden: !k.deleted, headVersionId: null });
       }
       // 버전: 새로 보이게 된 것만 받아 온다
       const visible = new Set(versionIds.map((v) => v.id));
