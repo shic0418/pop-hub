@@ -60,7 +60,7 @@ const Remote = (() => {
     id: r.id, title: r.title, description: r.description, ownerId: r.owner_id, parentId: r.parent_id, rootId: r.root_id,
     permission: r.permission, generation: r.generation, year: r.year, createdAt: ts(r.created_at), updatedAt: ts(r.updated_at),
     deleted: r.deleted, deletedAt: ts(r.deleted_at), deletedBy: r.deleted_by, hidden: r.hidden, headVersionId: r.head_version_id,
-    forkKind: r.fork_kind || null, syncedParentVersionId: r.synced_parent_version_id || null,
+    forkKind: r.fork_kind || null, syncedParentVersionId: r.synced_parent_version_id || null, coverPath: r.cover_path || null,
   });
   const mapVersion = (r) => ({
     id: r.id, projectId: r.project_id, message: r.message, authorId: r.author_id, createdAt: ts(r.created_at), files: r.files,
@@ -219,6 +219,7 @@ const Remote = (() => {
       p_title: o.title, p_description: o.description || '', p_permission: o.permission,
       p_generation: num(o.generation), p_files: plainFiles(o.files), p_message: o.message || null,
     }),
+    setProjectCover: (id, path) => rpc('set_project_cover', { p_id: id, p_path: path || '' }),
     updateProjectInfo: (id, o) => rpc('update_project_info', {
       p_id: id, p_title: o.title ?? null, p_description: o.description ?? null, p_permission: o.permission ?? null,
       p_generation: o.generation === undefined ? null : String(o.generation ?? ''),
@@ -353,9 +354,19 @@ const Remote = (() => {
       });
       return { size: file.size, mime: file.type || '' };
     };
+    // [v2.4] 화면에 보이는 이미지(목록 대표 이미지 등)는 다시 그릴 때마다 새 주소를 받지 않도록 잠시 재사용한다
+    const shownUrls = new Map();
     FileStore.url = async (path, downloadName) => {
-      const { data, error } = await client.storage.from('pop-files').createSignedUrl(path, 60, downloadName ? { download: downloadName } : undefined);
+      if (!downloadName) {
+        const c = shownUrls.get(path);
+        if (c && c.until > Date.now()) return c.url;
+      }
+      const { data, error } = await client.storage.from('pop-files').createSignedUrl(path, downloadName ? 60 : 600, downloadName ? { download: downloadName } : undefined);
       if (error || !data?.signedUrl) throw new ApiError(storageError(error?.message || '파일 주소를 만들지 못했습니다.'));
+      if (!downloadName) {
+        if (shownUrls.size > 500) shownUrls.clear();
+        shownUrls.set(path, { url: data.signedUrl, until: Date.now() + 540000 });
+      }
       return data.signedUrl;
     };
   }

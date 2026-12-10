@@ -1858,6 +1858,41 @@ ok(r.err?.includes('수정할 차시'), '빈 목록은 거절');
 }
 
 
+// 38b. [v2.4] 프로젝트 목록 대표 이미지
+{
+  const one = async (sql, params = []) => (await db.query(sql, params)).rows[0];
+  let r = await as(TM, `select create_project('표지 테스트', '', 'free', 3, $1::jsonb) id`, [JSON.stringify([{ path: 'README.md', content: '# 표지' }, { path: 'index.html', content: '<p>x</p>' }])]);
+  const CP = r.rows?.[0]?.id;
+  ok(!!CP, '대표 이미지 테스트용 프로젝트 (' + (r.err || '') + ')');
+  const ins = (uid, name, size = 50, mime = 'image/png') => as(uid, `insert into storage.objects (bucket_id, name, metadata) values ('pop-files', $1, $2)`, [name, { size, mimetype: mime }]);
+  const c1 = `cover/project/${CP}/${uuidv()}-shot.png`;
+  r = await ins(TX, c1);
+  ok(!!r.err, '다른 부원은 남의 프로젝트 대표 이미지 폴더에 못 올림');
+  r = await ins(TM, `cover/project/${CP}/${uuidv()}-note.txt`);
+  ok(!!r.err, '대표 이미지 폴더에는 이미지 형식만 올림');
+  r = await ins(TM, c1);
+  ok(!r.err, '작성자는 대표 이미지를 올림 (' + (r.err || '') + ')');
+  ok(await objCount(TX, c1) === 0, '등록 전 대표 이미지는 다른 부원이 못 봄');
+  ok(await objCount(TM, c1) === 1, '등록 전 대표 이미지도 작성자는 봄');
+  r = await as(TX, `select set_project_cover($1, $2)`, [CP, c1]);
+  ok(r.err?.includes('작성자만'), '작성자가 아니면 대표 이미지 지정 불가');
+  r = await as(TM, `select set_project_cover($1, $2)`, [CP, `cover/project/${CP}/${uuidv()}-none.png`]);
+  ok(r.err?.includes('찾을 수 없습니다'), '올리지 않은 파일은 지정 불가');
+  r = await as(TM, `select set_project_cover($1, $2)`, [CP, `cover/team/${CP}/x.png`]);
+  ok(r.err?.includes('올바르지 않은 파일 경로'), '다른 폴더의 파일은 지정 불가');
+  ok(await one(`select private.is_orphan_path($1) o`, [c1]).then((x) => x.o === true), '지정 전에는 고아 파일');
+  r = await as(TM, `select set_project_cover($1, $2)`, [CP, c1]);
+  ok(!r.err && (await one(`select cover_path from projects where id = $1`, [CP])).cover_path === c1, '대표 이미지 지정');
+  ok(await objCount(TX, c1) === 1, '지정된 대표 이미지는 다른 부원도 봄');
+  ok(await one(`select private.is_orphan_path($1) o`, [c1]).then((x) => x.o === false), '지정된 대표 이미지는 고아 파일이 아님');
+  r = await as(TM, `select set_project_cover($1, '')`, [CP]);
+  ok(!r.err && (await one(`select cover_path from projects where id = $1`, [CP])).cover_path === null, '대표 이미지 지우기');
+  ok(await objCount(TX, c1) === 0, '지운 대표 이미지는 다른 부원이 못 봄');
+  await as(TM, `select set_project_cover($1, $2)`, [CP, c1]);
+  r = await as(ST, `select set_hidden($1, true)`, [CP]);
+  ok(!r.err && await objCount(TX, c1) === 0, '숨긴 프로젝트의 대표 이미지는 다른 부원이 못 봄');
+}
+
 // 39. 클라이언트 CSV 파서 (js/util.js 의 parseRosterCsv)
 {
   const vm = await import('node:vm');
