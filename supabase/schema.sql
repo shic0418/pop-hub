@@ -951,6 +951,24 @@ begin
   end if;
 end $$;
 
+-- [v2.4] 수정 종류 나중에 바꾸기 (작성자·운영진). '차시 과제'는 과제 시작 때 붙으므로 운영진만 붙이거나 뗀다.
+create or replace function public.set_fork_kind(p_id uuid, p_kind text) returns void
+language plpgsql security definer set search_path = public as $$
+declare u profiles; p projects; v_kind text;
+begin
+  u := private.require_active();
+  p := private.get_project(p_id);
+  if p.deleted then raise exception '삭제된 프로젝트입니다.'; end if;
+  if p.parent_id is null then raise exception '원본 프로젝트에는 수정 종류가 없습니다.'; end if;
+  if p.owner_id <> u.id and not private.is_staff() then raise exception '작성자 또는 운영진만 수정 종류를 바꿀 수 있습니다.'; end if;
+  v_kind := private.check_fork_kind(p_kind);
+  if v_kind is not distinct from p.fork_kind then return; end if;
+  if (v_kind = 'assignment' or p.fork_kind = 'assignment') and not private.is_staff() then
+    raise exception '"차시 과제"는 운영진만 붙이거나 뗄 수 있습니다.';
+  end if;
+  update projects set fork_kind = v_kind where id = p_id;
+end $$;
+
 -- [v2.4] 목록 카드 대표 이미지 지정 (작성자만). p_path: '' = 지우기. 이전 이미지는 고아 파일이 되어 관리 화면에서 정리한다.
 create or replace function public.set_project_cover(p_id uuid, p_path text) returns void
 language plpgsql security definer set search_path = public as $$

@@ -561,6 +561,7 @@ function projectHeader(p, u) {
       <details class="dropdown more"><summary class="btn btn-icon" aria-label="더 보기">${icon('Ellipsis', 16)}</summary><div class="dropdown-menu">
         ${isOwner && active ? html`<button data-act="editInfo" data-id="${p.id}">${icon('Settings2', 15)}정보·허용 범위 변경</button>` : ''}
         ${staff && !isOwner && !p.deleted ? html`<button data-act="editGen" data-id="${p.id}">${icon('Layers', 15)}아카이브 기수 변경</button>` : ''}
+        ${p.parentId && !p.deleted && active && (isOwner || staff) && (staff || p.forkKind !== 'assignment') ? html`<button data-act="editKind" data-id="${p.id}">${icon('Tag', 15)}수정 종류 변경</button>` : ''}
         ${staff ? html`<button data-act="hide" data-id="${p.id}" data-v="${p.hidden ? '0' : '1'}">${icon(p.hidden ? 'Eye' : 'EyeOff', 15)}${p.hidden ? '숨김 해제' : '숨김 처리'}</button>
           <button data-act="hideTree" data-id="${p.id}">${icon('EyeOff', 15)}하위 수정본까지 숨김</button>` : ''}
         ${!isOwner && active ? html`<button data-act="report" data-id="${p.id}">${icon('Flag', 15)}신고</button>` : ''}
@@ -3251,6 +3252,19 @@ const Actions = {
     if (!permission) throw new Error('1, 2, 3 중 하나를 입력하세요.');
     const generation = prompt('기수 (비우면 미지정)', p.generation ?? ''); if (generation == null) return;
     await Api.updateProjectInfo(p.id, { title, description, permission, generation: generation.trim() }); render(); toast('저장했습니다.', 'ok');
+  },
+  async editKind(el) {
+    const p = Api.getProject(el.dataset.id);
+    const staff = Api.isStaff(Api.me());
+    // '차시 과제'는 운영진만 고를 수 있다
+    const keys = Object.keys(FORK_KIND_LABEL).filter((k) => k !== 'assignment' || staff);
+    const lines = ['0 = 고르지 않음', ...keys.map((k, i) => `${i + 1} = ${FORK_KIND_LABEL[k]}`)];
+    const cur = p.forkKind ? String(keys.indexOf(p.forkKind) + 1) : '0';
+    const ans = prompt(`수정 종류를 번호로 고르세요\n${lines.join('\n')}`, cur); if (ans == null) return;
+    const n = Number(ans.trim());
+    if (!Number.isInteger(n) || n < 0 || n > keys.length) throw new Error(`0부터 ${keys.length}까지의 번호를 입력하세요.`);
+    await Api.setForkKind(p.id, n ? keys[n - 1] : ''); render();
+    toast(n ? `수정 종류를 "${FORK_KIND_LABEL[keys[n - 1]]}"(으)로 바꿨습니다.` : '수정 종류를 지웠습니다.', 'ok');
   },
   async editGen(el) {
     const p = Api.getProject(el.dataset.id);

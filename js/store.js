@@ -398,6 +398,18 @@ const Api = (() => {
     if (permission != null) { if (!PERMS.includes(permission)) fail('잘못된 허용 범위'); p.permission = permission; }
     Store.save();
   }
+  /** [v2.4] 수정 종류 나중에 바꾸기 (작성자·운영진, '차시 과제'는 운영진만) */
+  function setForkKind(id, kind) {
+    const u = requireActive(); const p = getProject(id);
+    if (p.deleted) fail('삭제된 프로젝트입니다.');
+    if (!p.parentId) fail('원본 프로젝트에는 수정 종류가 없습니다.');
+    if (p.ownerId !== u.id && !isStaff(u)) fail('작성자 또는 운영진만 수정 종류를 바꿀 수 있습니다.');
+    const k = String(kind || '').trim() || null;
+    if (k && !['feature', 'fix', 'design', 'practice', 'assignment'].includes(k)) fail('잘못된 수정 종류입니다.');
+    if (k === (p.forkKind || null)) return;
+    if ((k === 'assignment' || p.forkKind === 'assignment') && !isStaff(u)) fail('"차시 과제"는 운영진만 붙이거나 뗄 수 있습니다.');
+    p.forkKind = k; Store.save();
+  }
   /** [v2.4] 목록 카드 대표 이미지 (작성자만). '' = 지우기 */
   function setProjectCover(id, path) {
     const u = requireActive(); const p = getProject(id);
@@ -1723,7 +1735,7 @@ const Api = (() => {
   return {
     me, isStaff, isAdmin, isOwner, hasRole, hasPerm, canServerDetail, roleLabel, login, logout, user, listUsers, approveUser, rejectUser, setUserStatus, setUserGeneration,
     settings, updateSettings, rawProject, canSee, getProject, listProjects, generations, childrenOf, treeOf, lineage, contributors,
-    versionsOf, getVersion, headOf, versionNumber, createProject, updateProjectInfo, setProjectCover, commitVersion,
+    versionsOf, getVersion, headOf, versionNumber, createProject, updateProjectInfo, setProjectCover, setForkKind, commitVersion,
     forkCheck, forkProject, requestFork, forkRequestsFor, resolveForkRequest, canResolveFor, syncFromParent, setSessionStarter, FORK_KINDS,
     deleteProject, setHidden, mergeRequestsTo, mergeRequestsFrom, createMergeRequest, resolveMergeRequest,
     commentsOf, addComment, deleteComment, report, listReports, resolveReport, hiddenProjects,

@@ -1,0 +1,79 @@
+name: backup-schemas
+
+# 운영 DB 안에 예전에 손으로 만들어 둔 백업 스키마(backup_YYYYMMDD…)를 확인하거나 지운다.
+# 손으로만 실행한다: Actions → backup-schemas → Run workflow.
+#   action = list : 백업 스키마 목록과 크기·표 개수만 보여 준다 (아무것도 바꾸지 않음)
+#   action = drop : schemas 칸에 적은 스키마만 지운다. confirm 칸에 drop 을 입력해야 하고, 되돌릴 수 없다.
+# 주간 backup 워크플로(pg_dump)는 public·private·auth 만 내보내므로 이 백업 스키마는 거기에 들어 있지 않다.
+# 필요한 비밀값: SUPABASE_DB_URL
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'list 또는 drop'
+        required: true
+        default: list
+      schemas:
+        description: 'drop 할 스키마 이름 (쉼표로 구분, backup_ 로 시작하는 것만)'
+        required: false
+        default: ''
+      confirm:
+        description: 'drop 하려면 drop 을 입력'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-schemas
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      ACTION: ${{ github.event.inputs.action }}
+      SCHEMAS: ${{ github.event.inputs.schemas }}
+      CONFIRM: ${{ github.event.inputs.confirm }}
+    steps:
+      - name: 비밀값 확인
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::error::SUPABASE_DB_URL 비밀값이 없습니다."
+            exit 1
+          fi
+
+      - name: 백업 스키마 목록
+        run: |
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -F ' | ' -c "
+            select n.nspname,
+                   count(c.oid) filter (where c.relkind = 'r') as tables,
+                   pg_size_pretty(coalesce(sum(pg_total_relation_size(c.oid)) filter (where c.relkind = 'r'), 0)) as size
+              from pg_namespace n left join pg_class c on c.relnamespace = n.oid
+             where n.nspname like 'backup\_%'
+             group by n.nspname order by n.nspname;"
+
+      - name: 지우기
+        if: env.ACTION == 'drop'
+        run: |
+          if [ "$CONFIRM" != "drop" ]; then echo "::error::confirm 칸에 drop 을 입력해야 지웁니다."; exit 1; fi
+          sql="begin;"
+          IFS=',' read -ra names <<< "$SCHEMAS"
+          count=0
+          for raw in "${names[@]}"; do
+            name=$(echo "$raw" | tr -d '[:space:]')
+            [ -z "$name" ] && continue
+            # backup_ + 숫자 8자리 (+ 소문자 꼬리) 형식만 허용한다
+            if ! [[ "$name" =~ ^backup_[0-9]{8}[a-z0-9_]{0,8}$ ]]; then echo "::error::지울 수 없는 이름: $name"; exit 1; fi
+            sql="$sql drop schema \"$name\" cascade;"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then echo "::error::schemas 칸이 비어 있습니다."; exit 1; fi
+          sql="$sql commit;"
+          echo "$sql"
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -q -c "$sql"
+          echo "지운 뒤 남은 백업 스키마:"
+          psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -At -c "select coalesce(string_agg(nspname, ', ' order by nspname), '(없음)') from pg_namespace where nspname like 'backup\_%';"
