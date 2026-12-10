@@ -311,7 +311,7 @@ const Remote = (() => {
       };
     }
     Api.login = () => { throw new ApiError('Google 로그인 버튼을 이용하세요.'); };
-    Api.logout = async () => { await client.auth.signOut(); versionCache.clear(); ensuredFor = null; await refresh(); };
+    Api.logout = async () => { await client.auth.signOut(); versionCache.clear(); FileStore.clearUrlCache?.(); ensuredFor = null; await refresh(); };
     Api.ping = ping;
     Api.serverStatus = serverStatus;
     Api.previewRoster = async (year, rows) => rpc('preview_roster', { p_year: Number(year), p_rows: rosterRows(rows) });   // 미리보기는 아무것도 쓰지 않는다
@@ -355,19 +355,23 @@ const Remote = (() => {
       return { size: file.size, mime: file.type || '' };
     };
     // [v2.4] 화면에 보이는 이미지(목록 대표 이미지 등)는 다시 그릴 때마다 새 주소를 받지 않도록 잠시 재사용한다
+    // 같은 이미지를 동시에 여러 번 요청하면 한 번만 받는다. 로그아웃·계정이 바뀌면 비운다.
     const shownUrls = new Map();
-    FileStore.url = async (path, downloadName) => {
-      if (!downloadName) {
-        const c = shownUrls.get(path);
-        if (c && c.until > Date.now()) return c.url;
-      }
+    const sign = async (path, downloadName) => {
       const { data, error } = await client.storage.from('pop-files').createSignedUrl(path, downloadName ? 60 : 600, downloadName ? { download: downloadName } : undefined);
       if (error || !data?.signedUrl) throw new ApiError(storageError(error?.message || '파일 주소를 만들지 못했습니다.'));
-      if (!downloadName) {
-        if (shownUrls.size > 500) shownUrls.clear();
-        shownUrls.set(path, { url: data.signedUrl, until: Date.now() + 540000 });
-      }
       return data.signedUrl;
+    };
+    FileStore.clearUrlCache = () => shownUrls.clear();
+    FileStore.url = (path, downloadName) => {
+      if (downloadName) return sign(path, downloadName);
+      const c = shownUrls.get(path);
+      if (c && c.until > Date.now()) return c.p;
+      if (shownUrls.size > 500) shownUrls.clear();
+      const p = sign(path);
+      shownUrls.set(path, { p, until: Date.now() + 540000 });
+      p.catch(() => { if (shownUrls.get(path)?.p === p) shownUrls.delete(path); });
+      return p;
     };
   }
   function storageError(msg) {
@@ -444,6 +448,7 @@ const Remote = (() => {
     client.auth.onAuthStateChange((event, session) => {
       const uid = session?.user?.id || null;
       if (uid === (Store.db?.session?.authId || null)) return;
+      FileStore.clearUrlCache?.();
       refresh().then(() => window.render?.()).catch(console.error);
     });
   }
