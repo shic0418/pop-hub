@@ -195,6 +195,7 @@ function render() {
   const club = Api.settings().clubName;
   document.title = h1 && h1 !== club ? `${h1} · ${club}` : club;
   ui.after.forEach((fn) => { try { fn(); } catch (e) { console.error(e); } });
+  if (ui.present) applyPresent();
   hydrateImages();
 }
 function route(parts, q, u) {
@@ -377,7 +378,8 @@ function projectRow(p) {
   const forks = Api.childrenOf(p.id).length;
   const owner = Api.user(p.ownerId);
   return html`<a class="prow" href="#/p/${p.id}">
-    <div class="prow-main">
+    <div class="prow-main ${p.coverPath ? 'has-thumb' : ''}">
+      ${p.coverPath ? html`<span class="prow-thumb"><img data-path="${p.coverPath}" alt="" loading="lazy" hidden></span>` : ''}
       <div class="prow-title">${p.parentId ? icon('GitFork', 15) : icon('BookMarked', 15)}<span class="t">${p.title}</span>
         ${p.permission !== 'free' ? html`<span class="badge" title="${PERM_DESC[p.permission]}">${icon(PERM_ICON[p.permission], 12)}${PERM_LABEL[p.permission]}</span>` : ''}</div>
       ${p.description ? html`<div class="prow-desc">${p.description}</div>` : ''}
@@ -474,7 +476,8 @@ function tabCode(p, q) {
   const vq = isHead ? '' : `v=${v.id}&`;
   return html`
   ${!isHead ? html`<div class="callout callout-warn" style="margin-bottom:12px">${icon('History')}<div>과거 버전 <b>v${Api.versionNumber(v)}</b>을 보고 있습니다. <a class="inline-link" href="#/p/${p.id}">최신 버전으로 이동</a></div></div>` : ''}
-  <div class="code-browser">
+  <div class="code-browser ${presentCls('code')}" data-present="code">
+    ${ui.present === 'code' ? presentBar() : ''}
     <div class="cb-bar">
       <div class="cb-commit">${userChip(Api.user(v.authorId))}<span class="cb-msg ellipsis">${vMsg(v)}</span></div>
       <div class="cb-side">
@@ -483,6 +486,7 @@ function tabCode(p, q) {
           ${versions.map((x, i) => html`<option value="${x.id}" ${x.id === v.id ? raw('selected') : ''}>v${versions.length - i}${x.id === p.headVersionId ? ' (최신)' : ''} · ${vMsg(x).slice(0, 24)}</option>`)}
         </select></label>
         <a class="btn btn-sm btn-tertiary" href="#/p/${p.id}/versions">${icon('History', 14)}버전 ${versions.length}</a>
+        ${presentBtn('code')}
       </div>
     </div>
     <aside class="file-side" aria-label="파일 목록">
@@ -736,30 +740,597 @@ function mrItem(m, p, canResolve) {
 }
 
 /* --- 실행 --- */
+/* ---------- [v2.4] 발표 모드 ----------
+ * ui.present: 'code' | 'run' | null. 대상 영역(data-present)을 화면 전체로 크게 띄운다.
+ * 페이지 전체를 전체화면으로 바꾸므로 그 안에서 파일을 바꿔 보거나 실행해도 유지된다. 전체화면을 못 쓰는 브라우저는 화면을 덮는 방식만 쓴다. */
+const PRESENT_SCALES = [1, 1.25, 1.5, 1.75, 2, 2.5];
+function presentBar() {
+  const s = ui.presentScale ?? 2;
+  return html`<div class="present-bar" role="toolbar" aria-label="발표 모드">
+    <span class="present-hint">${icon('Presentation', 16)}발표 모드</span>
+    <div class="present-tools">
+      <button type="button" class="btn btn-sm" data-act="presentZoom" data-d="-1" aria-label="글자 작게" ${s <= 0 ? raw('disabled') : ''}>${icon('ZoomOut', 15)}</button>
+      <span class="num present-scale">${Math.round(PRESENT_SCALES[s] * 100)}%</span>
+      <button type="button" class="btn btn-sm" data-act="presentZoom" data-d="1" aria-label="글자 크게" ${s >= PRESENT_SCALES.length - 1 ? raw('disabled') : ''}>${icon('ZoomIn', 15)}</button>
+      <button type="button" class="btn btn-sm btn-primary" data-act="exitPresent">${icon('Minimize2', 14)}나가기<kbd>Esc</kbd></button>
+    </div></div>`;
+}
+const presentCls = (kind) => (ui.present === kind ? 'present-target' : '');
+const presentBtn = (kind) => html`<button type="button" class="btn btn-sm btn-tertiary present-open" data-act="enterPresent" data-kind="${kind}">${icon('Presentation', 14)}발표 모드</button>`;
+function applyPresent() {
+  const target = ui.present ? $app().querySelector(`[data-present="${ui.present}"]`) : null;
+  if (ui.present && !target) { exitPresent(); return; }
+  document.body.classList.toggle('presenting', !!target);
+  document.documentElement.style.setProperty('--present-scale', String(PRESENT_SCALES[ui.presentScale ?? 2]));
+}
+/** 다시 그리지 않고 지금 화면에서 바로 켜고 끈다 (실행 결과가 지워지지 않도록) */
+function enterPresent(kind) {
+  const target = $app().querySelector(`[data-present="${kind}"]`);
+  if (!target) return;
+  ui.present = kind;
+  if (ui.presentScale == null) ui.presentScale = 2;
+  target.classList.add('present-target');
+  target.insertAdjacentHTML('afterbegin', presentBar().s);
+  applyPresent();
+  const root = document.documentElement;
+  if (root.requestFullscreen && !document.fullscreenElement) root.requestFullscreen().catch(() => { /* 전체화면을 막은 브라우저는 화면 덮기만 쓴다 */ });
+  target.querySelector('.present-bar [data-act=exitPresent]')?.focus({ preventScroll: true });
+}
+function exitPresent() {
+  if (!ui.present) return;
+  ui.present = null;
+  document.querySelectorAll('.present-target').forEach((el) => el.classList.remove('present-target'));
+  document.querySelectorAll('.present-bar').forEach((el) => el.remove());
+  document.body.classList.remove('presenting');
+  if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+}
+function zoomPresent(d) {
+  ui.presentScale = Math.max(0, Math.min(PRESENT_SCALES.length - 1, (ui.presentScale ?? 2) + d));
+  const focused = document.activeElement?.closest?.('.present-bar') ? document.activeElement.dataset.d : null;
+  document.querySelectorAll('.present-bar').forEach((el) => el.outerHTML = presentBar().s);
+  applyPresent();
+  if (focused) {
+    const b = document.querySelector(`.present-bar [data-act=presentZoom][data-d="${focused}"]`);
+    (b && !b.disabled ? b : document.querySelector('.present-bar [data-act=exitPresent]'))?.focus({ preventScroll: true });
+  }
+}
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && ui.present) exitPresent(); });
+
+/* ---------- 실행 탭 ---------- */
+/** [v2.4] 실행 화면에서 고쳐 보는 중인 코드 (저장 전). 원본 최신 버전이 바뀌면 버린다. */
+function scratchOf(p) {
+  const sc = ui.scratch;
+  return sc && sc.projectId === p.id && sc.baseId === p.headVersionId ? sc : null;
+}
+const runFilesOf = (p) => (scratchOf(p) || Api.headOf(p)).files;
 function tabRun(p) {
-  const files = Api.headOf(p).files;
+  const head = Api.headOf(p);
+  const sc = scratchOf(p);
+  const files = sc ? sc.files : head.files;
   const htmlEntry = files.find((f) => /^index\.html?$/i.test(f.path)) || files.find((f) => /\.html?$/i.test(f.path));
   const pyFiles = files.filter((f) => /\.py$/i.test(f.path));
   if (!htmlEntry && !pyFiles.length) return empty('브라우저에서 실행할 수 있는 파일이 없습니다', '.py 또는 .html 파일이 있으면 여기서 바로 실행할 수 있습니다.');
-  const pyDefault = pyFiles.find((f) => /(^|\/)main\.py$/i.test(f.path)) || pyFiles[0];
-  return html`
-  ${pyFiles.length ? html`<section class="run-block">
-    <div class="section-head"><h2>Python 실행</h2><span class="faint xs">Pyodide · 앱과 분리된 격리 환경에서 실행</span></div>
-    <div class="row"><label><span class="sr-only">실행할 파일</span><select id="pyEntry" style="width:auto;min-width:180px">${pyFiles.map((f) => html`<option ${f === pyDefault ? raw('selected') : ''}>${f.path}</option>`)}</select></label>
-      <button class="btn btn-primary" data-act="runPy" data-id="${p.id}">${icon('Play', 15)}실행</button>
-      <button class="btn" data-act="stopPy">${icon('Square', 14)}중지</button>
-      <span class="faint xs">처음 실행할 때 Python 엔진(약 10MB)을 내려받습니다.</span></div>
-    <details class="stdin"><summary>${icon('Keyboard', 15)}input() 입력값 (한 줄에 하나)</summary><textarea id="pyStdin" rows="3" placeholder="예:&#10;10&#10;홍길동"></textarea></details>
-    <pre id="pyOut" class="console" aria-live="polite">실행 버튼을 누르세요.</pre></section>` : ''}
-  ${htmlEntry ? html`<section class="run-block">
-    <div class="section-head"><h2>HTML 미리보기</h2><span class="faint xs">격리된 iframe에서 실행</span></div>
-    <button class="btn btn-primary" data-act="runHtml" data-id="${p.id}" data-entry="${htmlEntry.path}">${icon('Play', 15)}${htmlEntry.path} 실행</button>
-    <iframe id="htmlOut" class="preview" sandbox="allow-scripts allow-modals allow-forms" title="HTML 미리보기"></iframe></section>` : ''}`;
+  const pyDefault = pyFiles.find((f) => f.path === ui.pyEntry?.[p.id]) || pyFiles.find((f) => /(^|\/)main\.py$/i.test(f.path)) || pyFiles[0];
+  const changed = !!sc && !sameFileSet(sc.files, head.files);
+  const usesGfx = pyFiles.some((f) => /^\s*(import|from)\s+(turtle|matplotlib)\b/m.test(f.content));
+  return html`<div class="run-area ${sc ? 'has-scratch' : ''} ${presentCls('run')}" data-present="run">
+    ${ui.present === 'run' ? presentBar() : ''}
+    <div class="run-tools">
+      ${sc ? html`<span id="scratchBadge" class="badge ${changed ? 'badge-warn' : ''}">${icon('FlaskConical', 12)}${changed ? '고쳐 보는 중 · 아직 저장 안 됨' : '고쳐 보는 중 · 바뀐 내용 없음'}</span>`
+        : html`<span class="faint small">코드를 저장하지 않고 고쳐서 바로 실행해 볼 수 있습니다.</span>`}
+      <div class="row">
+        ${sc ? html`<button type="button" class="btn btn-sm" data-act="scratchClose" data-id="${p.id}">${icon('RotateCcw', 14)}원래 코드로</button>`
+          : html`<button type="button" class="btn btn-sm" data-act="scratchOpen" data-id="${p.id}">${icon('Pencil', 14)}코드 고쳐 보기</button>`}
+        ${presentBtn('run')}
+      </div>
+    </div>
+    ${sc ? scratchPanel(p, sc) : ''}
+    <div class="run-outputs">
+    ${pyFiles.length ? html`<section class="run-block">
+      <div class="section-head"><h2>Python 실행</h2><span class="faint xs">Pyodide · 앱과 분리된 격리 환경에서 실행</span></div>
+      <div class="row"><label><span class="sr-only">실행할 파일</span><select id="pyEntry" data-change="pyEntry" data-id="${p.id}" style="width:auto;min-width:180px">${pyFiles.map((f) => html`<option ${f === pyDefault ? raw('selected') : ''}>${f.path}</option>`)}</select></label>
+        <button class="btn btn-primary" data-act="runPy" data-id="${p.id}">${icon('Play', 15)}${sc ? '고친 코드 실행' : '실행'}</button>
+        <button class="btn" data-act="stopPy">${icon('Square', 14)}중지</button>
+        <span class="faint xs">처음 실행할 때 Python 엔진(약 10MB)을 내려받습니다.${usesGfx ? ' turtle 그림과 matplotlib 그래프는 결과 창 아래에 나옵니다. turtle 의 키보드·마우스 입력과 타이머(ontimer)는 지원하지 않고, 그래프 글자는 영어로 쓰는 것이 좋습니다(한글은 네모로 보일 수 있음).' : ''}</span></div>
+      <details class="stdin"><summary>${icon('Keyboard', 15)}input() 입력값 (한 줄에 하나)</summary><textarea id="pyStdin" rows="3" placeholder="예:&#10;10&#10;홍길동"></textarea></details>
+      <pre id="pyOut" class="console" aria-live="polite">실행 버튼을 누르세요.</pre>
+      <div id="pyGfx" class="py-gfx"></div></section>` : ''}
+    ${htmlEntry ? html`<section class="run-block">
+      <div class="section-head"><h2>HTML 미리보기</h2><span class="faint xs">격리된 iframe에서 실행</span></div>
+      <button class="btn btn-primary" data-act="runHtml" data-id="${p.id}" data-entry="${htmlEntry.path}">${icon('Play', 15)}${htmlEntry.path} ${sc ? '고친 코드 실행' : '실행'}</button>
+      <iframe id="htmlOut" class="preview" sandbox="allow-scripts allow-modals allow-forms" title="HTML 미리보기"></iframe></section>` : ''}
+    </div>
+    ${coverSection(p, pyFiles.length > 0)}
+  </div>`;
+}
+/** [v2.4] 목록 카드 대표 이미지 (작성자만): 캡처한 이미지를 올리거나, Python 실행 결과 그림을 그대로 쓴다 */
+function coverSection(p, hasPy) {
+  const me = Api.me();
+  if (p.ownerId !== me.id || me.status !== 'active' || p.deleted) return '';
+  return html`<section class="run-block cover-set">
+    <div class="section-head"><h2>목록 대표 이미지</h2><span class="faint xs">프로젝트 목록에서 제목 옆에 작게 보입니다</span></div>
+    <div class="cover-set-body">
+      <div class="cover-now">${p.coverPath ? html`<img data-path="${p.coverPath}" alt="지금 대표 이미지" hidden>` : html`<span class="faint xs">없음</span>`}</div>
+      <div class="stack grow">
+        <form data-form="projectCover" data-id="${p.id}" class="row cover-form">
+          <label class="grow"><span class="sr-only">대표 이미지 파일</span><input type="file" name="cover" accept="image/png,image/jpeg,image/gif,image/webp" required></label>
+          <button class="btn btn-sm">${icon('Upload', 14)}${p.coverPath ? '바꾸기' : '올리기'}</button>
+        </form>
+        <div class="row">
+          ${hasPy ? html`<button type="button" class="btn btn-sm" data-act="coverFromRun" data-id="${p.id}">${icon('Image', 14)}실행 결과 그림으로 지정</button>` : ''}
+          ${p.coverPath ? html`<button type="button" class="btn btn-sm btn-tertiary" data-act="clearCover" data-id="${p.id}">지우기</button>` : ''}
+        </div>
+        <p class="faint xs" style="margin:0">실행 화면을 캡처해서(Windows: Win + Shift + S) 올리면 됩니다. png, jpg, gif, webp.${hasPy ? ' turtle 그림이나 matplotlib 그래프는 실행한 뒤 바로 지정할 수 있습니다.' : ''}</p>
+      </div>
+    </div>
+  </section>`;
+}
+/** [v2.4] 실행 탭을 다시 그려도 실행 결과(출력·그림·HTML 미리보기·입력값)는 그대로 둔다 */
+function renderKeepRun() {
+  const out = document.getElementById('pyOut'); const gfx = document.getElementById('pyGfx');
+  const ho = document.getElementById('htmlOut'); const stdin = document.getElementById('pyStdin');
+  const doc = ho && ho.srcdoc; const sv = stdin && stdin.value;
+  render();
+  if (out) document.getElementById('pyOut')?.replaceWith(out);
+  if (gfx) {
+    document.getElementById('pyGfx')?.replaceWith(gfx);
+    if (gfx._turtle) turtlePump(gfx._turtle);
+  }
+  const ho2 = document.getElementById('htmlOut'); if (ho2 && doc) ho2.srcdoc = doc;
+  const st2 = document.getElementById('pyStdin'); if (st2 && sv) { st2.value = sv; if (sv) st2.closest('details')?.setAttribute('open', ''); }
+}
+/** 고쳐 보기 편집기와 저장 방법 (작성자: 새 버전 / 다른 사람: 수정본) */
+function scratchPanel(p, sc) {
+  const cur = sc.files.find((f) => f.path === sc.current) || sc.files[0];
+  const me = Api.me();
+  const active = me.status === 'active' && !p.deleted;
+  const fc = active && p.ownerId !== me.id ? Api.forkCheck(p, me) : null;
+  const save = !active ? html`<p class="faint small">지금은 저장할 수 없습니다. 실행해 보는 것만 가능합니다.</p>`
+    : p.ownerId === me.id ? html`<form class="scratch-save" data-form="scratchSave" data-id="${p.id}" data-mode="version">
+        <label class="grow"><span class="sr-only">변경 설명</span><input name="message" maxlength="500" placeholder="변경 설명 (예: 점수 계산 버그 수정)" required></label>
+        <button class="btn btn-primary">${icon('Save', 14)}새 버전으로 저장</button></form>`
+    : fc.ok && !fc.needsApproval ? html`<form class="scratch-save" data-form="scratchSave" data-id="${p.id}" data-mode="fork">
+        <label class="grow"><span class="sr-only">수정본 제목</span><input name="title" maxlength="100" value="${p.title} 수정본" required></label>
+        <button class="btn btn-primary">${icon('GitFork', 14)}수정본으로 저장</button></form>`
+    : html`<p class="faint small">${fc.ok ? '원작자 승인이 필요한 프로젝트라 바로 저장할 수 없습니다. 실행해 보는 것만 가능합니다.' : fc.reason}</p>`;
+  return html`<section class="scratch" aria-label="코드 고쳐 보기">
+    <div class="scratch-head">
+      <label><span class="sr-only">고칠 파일</span><select data-change="scratchPick" data-id="${p.id}">${sc.files.map((f) => html`<option value="${f.path}" ${f === cur ? raw('selected') : ''}>${f.path}</option>`)}</select></label>
+      <span class="faint xs">실행 버튼은 여기서 고친 코드로 실행합니다. 저장하기 전에는 기록에 남지 않습니다.</span>
+    </div>
+    <textarea class="ed-text scratch-text" data-input="scratchText" data-path="${cur.path}" spellcheck="false" aria-label="${cur.path} 코드">${cur.content}</textarea>
+    ${save}
+  </section>`;
 }
 /* Python 실행: 부원이 올린 코드는 앱 데이터(localStorage)에 손댈 수 없도록
- * 출처가 분리된 sandbox iframe 안의 Web Worker에서 돌린다. 무한 루프는 [중지]로 iframe째 없앤다. */
+ * 출처가 분리된 sandbox iframe 안의 Web Worker에서 돌린다. 무한 루프는 [중지]로 iframe째 없앤다.
+ * [v2.4] Pyodide 기본 패키지(numpy, matplotlib 등)를 import 에 맞춰 불러오고, turtle 은 그리기 명령을 모아 캔버스로 보낸다. */
 function pyWorkerMain() {
   /* global importScripts, loadPyodide */
+  // 브라우저용 turtle: 창·마우스·키보드 입력은 지원하지 않고, 그리기 명령을 모아 화면으로 보낸다
+  const TURTLE_PY = `# POP-Hub browser turtle
+import math, json
+from _pop_bridge import turtle as _send
+
+_ops = []
+_turtles = []
+_cfg = {'w': 600, 'h': 600, 'bg': 'white'}
+_mode = [1.0]
+
+def _flush(final=False):
+    global _ops
+    if not _ops and not final:
+        return
+    msg = {'ops': _ops, 'screen': dict(_cfg), 'final': final}
+    if final:
+        msg['turtles'] = [[round(t._x, 2), round(t._y, 2), t._h, t._pc, t._fc] for t in _turtles if t._visible]
+    _ops = []
+    _send(json.dumps(msg))
+
+def _add(op):
+    _ops.append(op)
+    if len(_ops) >= 200:
+        _flush()
+
+def _color(c):
+    if isinstance(c, (tuple, list)):
+        if len(c) != 3:
+            raise TypeError('색은 (r, g, b) 세 값으로 지정하세요')
+        r, g, b = c
+        if _mode[0] == 1.0:
+            r, g, b = r * 255, g * 255, b * 255
+        return 'rgb(%d,%d,%d)' % (round(r), round(g), round(b))
+    return str(c)
+
+def _colorargs(a):
+    if len(a) == 1:
+        return _color(a[0])
+    if len(a) == 3:
+        return _color(tuple(a))
+    raise TypeError('잘못된 색 지정입니다')
+
+class Vec2D(tuple):
+    def __new__(cls, x, y):
+        return tuple.__new__(cls, (x, y))
+    def __add__(self, o):
+        return Vec2D(self[0] + o[0], self[1] + o[1])
+    def __sub__(self, o):
+        return Vec2D(self[0] - o[0], self[1] - o[1])
+    def __mul__(self, o):
+        if isinstance(o, Vec2D):
+            return self[0] * o[0] + self[1] * o[1]
+        return Vec2D(self[0] * o, self[1] * o)
+    __rmul__ = __mul__
+    def __neg__(self):
+        return Vec2D(-self[0], -self[1])
+    def __abs__(self):
+        return math.hypot(self[0], self[1])
+    def __repr__(self):
+        return '(%.2f,%.2f)' % (self[0], self[1])
+
+_SPEEDS = {'fastest': 0, 'fast': 10, 'normal': 6, 'slow': 3, 'slowest': 1}
+
+def _r(v):
+    v = float(v)
+    return round(v, 2) if math.isfinite(v) else 0.0
+
+def _xy(x, y):
+    if y is None:
+        if hasattr(x, '_x'):
+            return x._x, x._y
+        x, y = x
+    return x, y
+
+_tr = [True]
+
+class Turtle:
+    def __init__(self, shape='classic', undobuffersize=1000, visible=True):
+        self._x = 0.0
+        self._y = 0.0
+        self._h = 0.0
+        self._down = True
+        self._pc = 'black'
+        self._fc = 'black'
+        self._w = 1
+        self._fill = None
+        self._fops = []
+        self._speed = 3
+        self._visible = visible
+        _turtles.append(self)
+    def clone(self):
+        t = Turtle(visible=self._visible)
+        for k in ('_x', '_y', '_h', '_down', '_pc', '_fc', '_w', '_speed'):
+            setattr(t, k, getattr(self, k))
+        return t
+    def _move(self, x, y):
+        x = float(x)
+        y = float(y)
+        if self._down:
+            op = ['l', _r(self._x), _r(self._y), _r(x), _r(y), self._pc, self._w, self._speed if _tr[0] else 0]
+            if self._fill is not None:
+                self._fops.append(op)
+            else:
+                _add(op)
+        self._x, self._y = x, y
+        if self._fill is not None:
+            self._fill.append([_r(x), _r(y)])
+    def forward(self, distance):
+        a = math.radians(self._h)
+        self._move(self._x + distance * math.cos(a), self._y + distance * math.sin(a))
+    fd = forward
+    def backward(self, distance):
+        self.forward(-distance)
+    bk = back = backward
+    def left(self, angle):
+        self._h = (self._h + angle) % 360
+    lt = left
+    def right(self, angle):
+        self._h = (self._h - angle) % 360
+    rt = right
+    def goto(self, x, y=None):
+        x, y = _xy(x, y)
+        self._move(x, y)
+    setpos = setposition = goto
+    def teleport(self, x=None, y=None, fill_gap=False):
+        d = self._down
+        self._down = False
+        self._move(self._x if x is None else x, self._y if y is None else y)
+        self._down = d
+    def setx(self, x):
+        self._move(x, self._y)
+    def sety(self, y):
+        self._move(self._x, y)
+    def setheading(self, to_angle):
+        self._h = to_angle % 360
+    seth = setheading
+    def home(self):
+        self._move(0, 0)
+        self._h = 0.0
+    def position(self):
+        return Vec2D(self._x, self._y)
+    pos = position
+    def xcor(self):
+        return self._x
+    def ycor(self):
+        return self._y
+    def heading(self):
+        return self._h
+    def towards(self, x, y=None):
+        x, y = _xy(x, y)
+        return math.degrees(math.atan2(y - self._y, x - self._x)) % 360
+    def distance(self, x, y=None):
+        x, y = _xy(x, y)
+        return math.hypot(x - self._x, y - self._y)
+    def degrees(self, fullcircle=360.0):
+        pass
+    def radians(self):
+        pass
+    def penup(self):
+        self._down = False
+    pu = up = penup
+    def pendown(self):
+        self._down = True
+    pd = down = pendown
+    def isdown(self):
+        return self._down
+    def pensize(self, width=None):
+        if width is None:
+            return self._w
+        self._w = width
+    width = pensize
+    def pen(self, pen=None, **kw):
+        d = dict(pen or {})
+        d.update(kw)
+        if 'pencolor' in d: self.pencolor(d['pencolor'])
+        if 'fillcolor' in d: self.fillcolor(d['fillcolor'])
+        if 'pensize' in d: self.pensize(d['pensize'])
+        if 'pendown' in d: self._down = bool(d['pendown'])
+        if 'speed' in d: self.speed(d['speed'])
+        return {'pencolor': self._pc, 'fillcolor': self._fc, 'pensize': self._w, 'pendown': self._down, 'speed': self._speed, 'shown': self._visible}
+    def pencolor(self, *args):
+        if not args:
+            return self._pc
+        self._pc = _colorargs(args)
+    def fillcolor(self, *args):
+        if not args:
+            return self._fc
+        self._fc = _colorargs(args)
+    def color(self, *args):
+        if not args:
+            return (self._pc, self._fc)
+        if len(args) == 2:
+            self._pc = _color(args[0])
+            self._fc = _color(args[1])
+        else:
+            self._pc = self._fc = _colorargs(args)
+    def begin_fill(self):
+        self._flushfill()
+        self._fill = [[_r(self._x), _r(self._y)]]
+    def end_fill(self):
+        # 채우기를 먼저, 그 사이에 그린 선을 위에 그린다 (실제 turtle 처럼 선이 가려지지 않게)
+        if self._fill is not None and len(self._fill) > 2:
+            _add(['f', self._fill, self._fc, self._pc, self._w, self._down])
+        self._fill = None
+        self._flushfill()
+    def _flushfill(self):
+        ops, self._fops = self._fops, []
+        for op in ops:
+            _add(op)
+    def filling(self):
+        return self._fill is not None
+    def circle(self, radius, extent=None, steps=None):
+        if extent is None:
+            extent = 360
+        frac = abs(extent) / 360.0
+        if steps is None:
+            steps = 1 + int(min(11 + abs(radius) / 6.0, 59.0) * frac)
+        w = 1.0 * extent / steps
+        w2 = 0.5 * w
+        l = 2.0 * radius * math.sin(math.radians(w2))
+        if radius < 0:
+            l, w, w2 = -l, -w, -w2
+        self.left(w2)
+        for _ in range(steps):
+            self.forward(l)
+            self.left(w)
+        self.right(w2)
+    def dot(self, size=None, *color):
+        if size is None:
+            size = max(self._w + 4, self._w * 2)
+        c = _colorargs(color) if color else self._pc
+        _add(['d', _r(self._x), _r(self._y), size, c])
+    def write(self, arg, move=False, align='left', font=('Arial', 8, 'normal')):
+        f = list(font) if isinstance(font, (tuple, list)) else [str(font)]
+        while len(f) < 3:
+            f.append(8 if len(f) == 1 else 'normal')
+        _add(['w', _r(self._x), _r(self._y), str(arg), self._pc, str(align), str(f[0]), f[1], str(f[2])])
+    def speed(self, speed=None):
+        if speed is None:
+            return self._speed
+        if isinstance(speed, str):
+            speed = _SPEEDS.get(speed, 3)
+        speed = int(round(speed))
+        self._speed = speed if 1 <= speed <= 10 else 0
+    def hideturtle(self):
+        self._visible = False
+    ht = hideturtle
+    def showturtle(self):
+        self._visible = True
+    st = showturtle
+    def isvisible(self):
+        return self._visible
+    def shape(self, name=None):
+        return 'classic'
+    def shapesize(self, *a, **k):
+        return None
+    turtlesize = shapesize
+    def stamp(self):
+        return 0
+    def clearstamps(self, n=None):
+        pass
+    def clear(self):
+        _add(['c'])
+    def reset(self):
+        _add(['c'])
+        self._x = self._y = self._h = 0.0
+        self._down = True
+        self._pc = self._fc = 'black'
+        self._w = 1
+        self._fill = None
+    def getscreen(self):
+        return _SCREEN
+    def onclick(self, *a, **k):
+        pass
+    def onrelease(self, *a, **k):
+        pass
+    def ondrag(self, *a, **k):
+        pass
+    def undo(self):
+        pass
+    def tilt(self, *a):
+        pass
+
+Pen = RawTurtle = RawPen = Turtle
+
+class _Screen:
+    def bgcolor(self, *args):
+        if not args:
+            return _cfg['bg']
+        _cfg['bg'] = _colorargs(args)
+        _add(['b', _cfg['bg']])
+    def setup(self, width=600, height=600, startx=None, starty=None):
+        if isinstance(width, float) and width <= 1:
+            width = 800 * width
+        if isinstance(height, float) and height <= 1:
+            height = 600 * height
+        _cfg['w'] = max(50, min(2000, int(width)))
+        _cfg['h'] = max(50, min(2000, int(height)))
+    def screensize(self, canvwidth=None, canvheight=None, bg=None):
+        if canvwidth is None and canvheight is None and bg is None:
+            return (_cfg['w'], _cfg['h'])
+        if canvwidth:
+            _cfg['w'] = max(50, min(2000, int(canvwidth)))
+        if canvheight:
+            _cfg['h'] = max(50, min(2000, int(canvheight)))
+        if bg is not None:
+            self.bgcolor(bg)
+    def colormode(self, cmode=None):
+        if cmode is None:
+            return 255 if _mode[0] == 255 else 1.0
+        _mode[0] = 255 if cmode == 255 else 1.0
+    def title(self, *a):
+        pass
+    def tracer(self, n=None, delay=None):
+        # tracer(0): 움직임 없이 한 번에 그린다
+        if n is None:
+            return 1 if _tr[0] else 0
+        _tr[0] = bool(n)
+    def update(self):
+        _flush()
+    def setworldcoordinates(self, *a):
+        pass
+    def register_shape(self, *a, **k):
+        pass
+    addshape = register_shape
+    def bgpic(self, *a):
+        return 'nopic'
+    def delay(self, *a):
+        pass
+    def listen(self, *a):
+        pass
+    def onkey(self, *a, **k):
+        pass
+    onkeypress = onkeyrelease = onkey
+    def onclick(self, *a, **k):
+        pass
+    onscreenclick = onclick
+    def ontimer(self, *a, **k):
+        pass
+    def mode(self, *a):
+        pass
+    def window_width(self):
+        return _cfg['w']
+    def window_height(self):
+        return _cfg['h']
+    def turtles(self):
+        return list(_turtles)
+    def clear(self):
+        _add(['c'])
+    clearscreen = resetscreen = reset = clear
+    def mainloop(self):
+        _flush()
+    done = exitonclick = mainloop
+    def bye(self):
+        pass
+    def textinput(self, title, prompt):
+        return input(prompt)
+    def numinput(self, title, prompt, default=None, minval=None, maxval=None):
+        s = input(prompt)
+        try:
+            return float(s)
+        except Exception:
+            return default
+
+_SCREEN = _Screen()
+def Screen():
+    return _SCREEN
+_default = []
+def _t():
+    if not _default:
+        _default.append(Turtle())
+    return _default[0]
+def getturtle():
+    return _t()
+getpen = getturtle
+
+for _n in ['forward', 'fd', 'backward', 'bk', 'back', 'left', 'lt', 'right', 'rt', 'goto', 'setpos', 'setposition', 'teleport', 'setx', 'sety',
+           'setheading', 'seth', 'home', 'position', 'pos', 'xcor', 'ycor', 'heading', 'towards', 'distance', 'penup', 'pu', 'up', 'pendown', 'pd',
+           'down', 'isdown', 'pensize', 'width', 'pen', 'pencolor', 'fillcolor', 'color', 'begin_fill', 'end_fill', 'filling', 'circle', 'dot',
+           'write', 'speed', 'hideturtle', 'ht', 'showturtle', 'st', 'isvisible', 'shape', 'shapesize', 'turtlesize', 'stamp', 'clearstamps',
+           'clear', 'reset', 'undo', 'tilt', 'onrelease', 'ondrag', 'degrees', 'radians', 'clone']:
+    globals()[_n] = (lambda n: lambda *a, **k: getattr(_t(), n)(*a, **k))(_n)
+for _n in ['bgcolor', 'setup', 'screensize', 'colormode', 'title', 'tracer', 'update', 'delay', 'listen', 'onkey', 'onkeypress', 'onkeyrelease',
+           'setworldcoordinates', 'register_shape', 'addshape', 'bgpic',
+           'onscreenclick', 'ontimer', 'mode', 'window_width', 'window_height', 'turtles', 'clearscreen', 'resetscreen', 'mainloop', 'done',
+           'exitonclick', 'bye', 'textinput', 'numinput']:
+    globals()[_n] = (lambda n: lambda *a, **k: getattr(_SCREEN, n)(*a, **k))(_n)
+def onclick(*a, **k):
+    pass
+class Terminator(Exception):
+    pass
+class TurtleGraphicsError(Exception):
+    pass
+def _finish():
+    for t in _turtles:
+        t._flushfill()
+    _flush(True)
+`;
+  // matplotlib: 창 대신 PNG 로 그려 화면으로 보낸다 (plt.show() 와 실행이 끝날 때)
+  const MPL_PY = `# POP-Hub matplotlib bridge
+import io, base64, warnings
+from _pop_bridge import image as _image
+_plt = []
+
+def setup():
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    warnings.filterwarnings('ignore', message='.*Glyph.*')
+    plt.close('all')
+    plt.show = show
+    _plt[:] = [plt]
+
+def show(*args, **kwargs):
+    if not _plt:
+        return
+    plt = _plt[0]
+    for n in plt.get_fignums():
+        fig = plt.figure(n)
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=100, bbox_inches='tight')
+        _image(base64.b64encode(buf.getvalue()).decode('ascii'))
+    plt.close('all')
+`;
   let pyP = null;
   onmessage = async (e) => {
     const { files, entry, stdin } = e.data;
@@ -767,9 +1338,27 @@ function pyWorkerMain() {
       if (!pyP) {
         postMessage({ t: 'status', s: 'Python 엔진을 준비하는 중입니다… (처음 한 번만)' });
         importScripts('https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js');
-        pyP = loadPyodide();
+        pyP = loadPyodide().then((py) => {
+          py.registerJsModule('_pop_bridge', { turtle: (s) => postMessage({ t: 'turtle', s }), image: (s) => postMessage({ t: 'img', s }) });
+          py.FS.mkdirTree('/home/pyodide/_pop');
+          py.FS.writeFile('/home/pyodide/_pop/turtle.py', TURTLE_PY);
+          py.FS.writeFile('/home/pyodide/_pop/_popmpl.py', MPL_PY);
+          return py;
+        });
       }
       const py = await pyP;
+      // 프로젝트가 import 하는 Pyodide 기본 패키지(numpy, matplotlib, pandas 등)를 불러온다
+      const pyCode = files.filter((f) => /\.py$/i.test(f.path)).sort((a, b) => (b.path === entry) - (a.path === entry)).map((f) => f.content);
+      const allCode = pyCode.join('\n');
+      // 파일마다 따로 찾는다 (한 파일의 문법 오류 때문에 다른 파일의 패키지를 못 불러오는 일이 없도록)
+      for (const code of pyCode) {
+        try {
+          await py.loadPackagesFromImports(code, {
+            messageCallback: (m) => { if (/^Loading /.test(m)) postMessage({ t: 'status', s: '패키지를 불러오는 중입니다… (' + m.replace(/^Loading /, '') + ')' }); },
+            errorCallback: () => {},
+          });
+        } catch (err) { postMessage({ t: 'err', s: '패키지를 불러오지 못했습니다: ' + ((err && err.message) || err) }); }
+      }
       postMessage({ t: 'clear' });
       py.setStdout({ batched: (s) => postMessage({ t: 'out', s }) });
       py.setStderr({ batched: (s) => postMessage({ t: 'err', s }) });
@@ -783,21 +1372,29 @@ function pyWorkerMain() {
         py.FS.writeFile(full, f.content);
       }
       const entryDir = (dir + '/' + entry).slice(0, (dir + '/' + entry).lastIndexOf('/'));
-      // 이전 실행에서 불러온 프로젝트 모듈을 지워 새 코드가 쓰이도록 한다
+      // 이전 실행에서 불러온 프로젝트 모듈과 turtle 상태를 지워 새 코드가 쓰이도록 한다
       py.runPython(`
 import sys, os
 for _k in [k for k, m in list(sys.modules.items()) if (getattr(m, '__file__', '') or '').startswith('/home/pyodide/run_')]:
     del sys.modules[_k]
-sys.path = [p for p in sys.path if not p.startswith('/home/pyodide/run_')]
+for _k in ('turtle', '_popmpl'):
+    sys.modules.pop(_k, None)
+sys.path = [p for p in sys.path if not p.startswith('/home/pyodide/run_') and p != '/home/pyodide/_pop']
+sys.path.insert(0, '/home/pyodide/_pop')
 sys.path.insert(0, ${JSON.stringify(entryDir)})
 os.chdir(${JSON.stringify(dir)})
 `);
+      if (/\bmatplotlib\b/.test(allCode)) py.runPython('import _popmpl\n_popmpl.setup()');
       const g = py.toPy({ __name__: '__main__' });
       const t0 = performance.now();
       try {
         await py.runPythonAsync(files.find((f) => f.path === entry).content, { globals: g, filename: entry });
-        postMessage({ t: 'done', ms: Math.round(performance.now() - t0) });
-      } finally { g.destroy(); }
+      } finally {
+        g.destroy();
+        // 그리다 만 그림·그래프도 보여 준다
+        try { py.runPython("import sys\nfor _n, _f in (('turtle', '_finish'), ('_popmpl', 'show')):\n    _m = sys.modules.get(_n)\n    if _m: getattr(_m, _f)()"); } catch (err2) { /* 그림 내보내기 실패는 실행 결과에 영향 없음 */ }
+      }
+      postMessage({ t: 'done', ms: Math.round(performance.now() - t0) });
     } catch (err) {
       if (!pyP || String(err).includes('importScripts')) pyP = null;
       postMessage({ t: 'err', s: String((err && err.message) || err) });
@@ -830,11 +1427,13 @@ function stopPython() {
   PyRunner.frame.remove(); PyRunner.frame = null;
   PyRunner.onMsg?.({ t: 'stopped' });
 }
-async function runPython(projectId, entry, out, stdin) {
-  const files = Api.headOf(Api.getProject(projectId)).files.map((f) => ({ path: f.path, content: f.content }));
+async function runPython(files, entry, out, stdin, gfx) {
+  files = files.map((f) => ({ path: f.path, content: f.content }));
   const frame = getPyFrame();
   await PyRunner.ready;
   out.textContent = '';
+  if (gfx) { gfx.innerHTML = ''; delete gfx._turtle; }
+  let figs = 0;
   const write = (s, err) => { const span = document.createElement('span'); if (err) span.className = 'err'; span.textContent = s + '\n'; out.appendChild(span); out.scrollTop = out.scrollHeight; };
   return new Promise((resolve) => {
     PyRunner.onMsg = (m) => {
@@ -842,12 +1441,101 @@ async function runPython(projectId, entry, out, stdin) {
       else if (m.t === 'clear') out.textContent = '';
       else if (m.t === 'out') write(m.s);
       else if (m.t === 'err') write(m.s, true);
-      else if (m.t === 'done') { write(`\n실행 완료 · ${m.ms}ms`); resolve(); }
+      else if (m.t === 'img' && gfx && typeof m.s === 'string') {
+        const fig = document.createElement('figure'); fig.className = 'py-fig';
+        const img = document.createElement('img'); img.src = 'data:image/png;base64,' + m.s.replace(/[^A-Za-z0-9+/=]/g, ''); img.alt = `matplotlib 그래프 ${++figs}`;
+        fig.appendChild(img); gfx.appendChild(fig);
+      } else if (m.t === 'turtle' && gfx && typeof m.s === 'string') {
+        try { turtleFeed(gfx, JSON.parse(m.s)); } catch (err) { console.warn('turtle 그림을 그리지 못했습니다', err); }
+      } else if (m.t === 'done') { write(`\n실행 완료 · ${m.ms}ms`); resolve(); }
       else if (m.t === 'fail') resolve();
       else if (m.t === 'stopped') { write('\n실행을 중지했습니다.', true); resolve(); }
     };
     frame.contentWindow.postMessage({ files, entry, stdin }, '*');
   });
+}
+/* turtle 그림: 그리기 명령을 받아 캔버스에 차례로 그린다 (turtle 좌표: 가운데가 (0,0), 위가 +y). speed(0) 은 바로, 나머지는 속도에 맞춰 움직인다. */
+function turtleFeed(gfx, msg) {
+  let st = gfx._turtle;
+  if (!st) {
+    const wrap = document.createElement('div'); wrap.className = 'turtle-wrap';
+    const c = document.createElement('canvas'); c.className = 'turtle-canvas'; c.setAttribute('role', 'img'); c.setAttribute('aria-label', 'turtle 그림');
+    wrap.appendChild(c); gfx.prepend(wrap);
+    st = gfx._turtle = { c, ctx: c.getContext('2d'), q: [], i: 0, w: 0, h: 0, running: false, turtles: null };
+  }
+  const s0 = msg.screen || {};
+  const clampDim = (v) => Math.max(50, Math.min(2000, Math.round(Number(v)) || 600));
+  const scr = { w: clampDim(s0.w), h: clampDim(s0.h), bg: String(s0.bg || 'white') };
+  if (st.w !== scr.w || st.h !== scr.h) {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    st.w = scr.w; st.h = scr.h;
+    st.c.width = Math.round(scr.w * dpr); st.c.height = Math.round(scr.h * dpr);
+    st.c.style.aspectRatio = `${scr.w} / ${scr.h}`;
+    st.c.style.maxWidth = scr.w + 'px';
+    st.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  if (!st.bgSet) { st.c.style.background = scr.bg || 'white'; st.bgSet = true; }
+  (msg.ops || []).forEach((op) => st.q.push(op));
+  if (msg.final) st.turtles = msg.turtles || [];
+  turtlePump(st);
+}
+function turtleOp(st, op) {
+  const ctx = st.ctx; const X = (x) => st.w / 2 + Number(x); const Y = (y) => st.h / 2 - Number(y);
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  switch (op[0]) {
+    case 'l': ctx.strokeStyle = op[5]; ctx.lineWidth = Number(op[6]) || 1; ctx.beginPath(); ctx.moveTo(X(op[1]), Y(op[2])); ctx.lineTo(X(op[3]), Y(op[4])); ctx.stroke(); break;
+    case 'f': {
+      const pts = Array.isArray(op[1]) ? op[1] : [];
+      ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.closePath();
+      ctx.fillStyle = op[2]; ctx.fill('evenodd');
+      break;
+    }
+    case 'd': ctx.beginPath(); ctx.arc(X(op[1]), Y(op[2]), Math.max(0.5, Number(op[3]) / 2), 0, Math.PI * 2); ctx.fillStyle = op[4]; ctx.fill(); break;
+    case 'w': {
+      const style = String(op[8] || '');
+      const px = Math.max(6, Math.min(200, Math.round((Number(op[7]) || 8) * 1.33)));
+      ctx.font = `${/italic/.test(style) ? 'italic ' : ''}${/bold/.test(style) ? 'bold ' : ''}${px}px "${String(op[6]).replace(/["\\;{}]/g, '')}", "Pretendard", sans-serif`;
+      ctx.fillStyle = op[4]; ctx.textAlign = op[5] === 'center' ? 'center' : op[5] === 'right' ? 'right' : 'left'; ctx.textBaseline = 'alphabetic';
+      ctx.fillText(String(op[3]), X(op[1]), Y(op[2])); break;
+    }
+    case 'b': st.c.style.background = op[1]; break;
+    case 'c': ctx.clearRect(0, 0, st.w, st.h); break;
+    default: break;
+  }
+}
+function turtleArrows(st) {
+  const ctx = st.ctx;
+  (st.turtles || []).forEach(([x, y, h, pc, fc]) => {
+    const a = (Number(h) * Math.PI) / 180; const cx = st.w / 2 + Number(x); const cy = st.h / 2 - Number(y);
+    const pt = (dx, dy) => [cx + dx * Math.cos(a) + dy * Math.sin(a), cy - dx * Math.sin(a) + dy * Math.cos(a)];
+    ctx.beginPath(); [pt(9, 0), pt(-5, 5), pt(-2, 0), pt(-5, -5)].forEach(([px, py], i) => (i ? ctx.lineTo(px, py) : ctx.moveTo(px, py))); ctx.closePath();
+    ctx.fillStyle = fc; ctx.fill(); ctx.strokeStyle = pc; ctx.lineWidth = 1; ctx.stroke();
+  });
+}
+function turtlePump(st) {
+  if (st.running) return;
+  st.running = true;
+  const instant = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const frame = window.requestAnimationFrame ? (fn) => window.requestAnimationFrame(fn) : (fn) => setTimeout(fn, 16);
+  const step = () => {
+    if (!st.c.isConnected) { st.running = false; return; }
+    let drawn = 0;
+    while (st.i < st.q.length) {
+      const op = st.q[st.i];
+      if (!instant && op[0] === 'l' && op[7]) {
+        // 속도 1~10: 한 프레임에 그리는 선 수. 남은 양이 아주 많으면 빨리 감는다
+        const per = Math.max(1, Math.round((op[7] * op[7]) / 4)) * (st.q.length - st.i > 4000 ? 8 : 1);
+        if (drawn >= per) break;
+        drawn++;
+      }
+      try { turtleOp(st, op); } catch (err) { /* 잘못된 명령 하나는 건너뛴다 */ }
+      st.i++;
+    }
+    if (st.i > 5000) { st.q = st.q.slice(st.i); st.i = 0; }
+    if (st.i < st.q.length) frame(step);
+    else { st.running = false; if (st.turtles) { turtleArrows(st); st.turtles = null; } }
+  };
+  frame(step);
 }
 function buildHtmlDoc(files, entry) {
   const find = (rel) => { const p = resolvePath(dirName(entry), rel); return p ? files.find((f) => f.path === p) : null; };
@@ -1596,7 +2284,8 @@ function viewSession(yearStr, noStr, q) {
   return html`
   <div class="eyebrow"><a href="#/activity">활동</a>${icon('ChevronRight', 13)}<a href="#/activity/${year}">${year}년</a>${icon('ChevronRight', 13)}<span>${no}차시</span></div>
   ${pageHeader(s.title, s.heldOn ? `${s.heldOn}${s.description ? ' · ' : ''}${s.description}` : s.description,
-    html`${readOnlyBadge(year)}${canEdit && !editing ? html`<a class="btn btn-sm" href="${base}?edit=1">${icon('Pencil', 14)}차시 정보 수정</a>` : ''}`, all.length)}
+    html`${readOnlyBadge(year)}${me.status === 'active' && presenterPool(s).length ? html`<button type="button" class="btn btn-sm" data-act="pickOpen" data-id="${s.id}">${icon('Shuffle', 14)}발표자 뽑기</button>` : ''}${canEdit && !editing ? html`<a class="btn btn-sm" href="${base}?edit=1">${icon('Pencil', 14)}차시 정보 수정</a>` : ''}`, all.length)}
+  ${pickerPanel(s)}
   ${past && canEdit ? html`<div class="callout callout-warn" style="margin-bottom:12px">${icon('TriangleAlert')}<div>지난 연도의 차시입니다. 수정하면 감사 기록에 남습니다.</div></div>` : ''}
   ${editing ? html`<form data-form="session" data-id="${s.id}" data-back="${base}" class="stack narrow" style="margin-bottom:24px">
     <label class="field"><span>제목</span><input name="title" value="${s.title}" maxlength="100" required></label>
@@ -1625,6 +2314,43 @@ function viewSession(yearStr, noStr, q) {
       <div class="item-side">${fmtDate(t.createdAt).slice(0, 10)}</div></div>`)}</div></section>` : ''}
   ${postsHere.length ? html`<section class="section"><div class="section-head"><h2>동아리 게시물<span class="count">${postsHere.length}</span></h2></div>
     <div class="post-list">${postsHere.map(postRow)}</div></section>` : ''}`;
+}
+/** [v2.4] 발표자 뽑기: 이 차시에 결과물을 낸 사람(시작 코드 작성자 제외) 중에서 한 명씩, 겹치지 않게 뽑는다 */
+function presenterPool(s) {
+  const m = new Map();
+  Api.projectsOfSession(s.id).filter((p) => p.id !== s.starterProjectId).forEach((p) => {
+    const o = Api.user(p.ownerId);
+    if (!o || o.status !== 'active') return;
+    if (!m.has(o.id)) m.set(o.id, { user: o, projects: [] });
+    m.get(o.id).projects.push(p);
+  });
+  return [...m.values()].sort((a, b) => a.user.name.localeCompare(b.user.name));
+}
+const randInt = (n) => (window.crypto?.getRandomValues ? window.crypto.getRandomValues(new Uint32Array(1))[0] : Math.floor(Math.random() * 2 ** 32)) % n;
+function pickerPanel(s) {
+  const pk = ui.picker && ui.picker.sessionId === s.id ? ui.picker : null;
+  if (!pk) return '';
+  const pool = presenterPool(s);
+  const ids = new Set(pool.map((x) => x.user.id));
+  pk.done = pk.done.filter((id) => ids.has(id));
+  const cur = pool.find((x) => x.user.id === pk.current) || null;
+  const left = pool.filter((x) => !pk.done.includes(x.user.id));
+  return html`<section class="picker ${presentCls('picker')}" data-present="picker" aria-label="발표자 뽑기">
+    ${ui.present === 'picker' ? presentBar() : ''}
+    <div class="picker-stage" aria-live="polite">
+      ${cur ? html`<div class="picker-label">${pk.done.indexOf(cur.user.id) + 1}번째 발표자</div><div class="picker-name" id="pickerName">${cur.user.name}</div>
+        <div class="picker-proj">${cur.projects.map((p, i) => html`${i ? ' · ' : ''}<a class="link" href="#/p/${p.id}">${p.title}</a>`)}</div>`
+      : html`<div class="picker-label">발표자 뽑기</div><div class="picker-name is-idle" id="pickerName">?</div><div class="picker-proj faint">결과물을 낸 ${pool.length}명 중에서 한 명씩 겹치지 않게 뽑습니다.</div>`}
+    </div>
+    <div class="picker-tools">
+      <button type="button" class="btn btn-primary" data-act="pickPresenter" data-id="${s.id}" ${left.length ? '' : raw('disabled')}>${icon('Shuffle', 15)}${!left.length ? '모두 뽑았습니다' : cur ? '다음 발표자' : '뽑기'}</button>
+      ${pk.done.length ? html`<button type="button" class="btn" data-act="pickReset" data-id="${s.id}">${icon('RotateCcw', 14)}처음부터</button>` : ''}
+      ${presentBtn('picker')}
+      <button type="button" class="btn btn-tertiary" data-act="pickClose">닫기</button>
+      <span class="faint small picker-left">남은 사람 ${left.length} / ${pool.length}명</span>
+    </div>
+    ${pk.done.length ? html`<ol class="picker-order" aria-label="뽑힌 순서">${pk.done.map((id) => html`<li class="${id === pk.current ? 'is-current' : ''}">${Api.user(id).name}</li>`)}</ol>` : ''}
+  </section>`;
 }
 /** [v2.3] 차시 과제 시작 코드와 제출 현황 */
 function starterSection(s, canEdit) {
@@ -1860,7 +2586,7 @@ function uploadTracker(form, files) {
 function hydrateImages() {
   document.querySelectorAll('img[data-path]').forEach((img) => {
     const path = img.dataset.path; img.removeAttribute('data-path');
-    FileStore.url(path).then((u) => { img.src = u; img.hidden = false; }).catch(() => { img.closest('.cover')?.remove(); });
+    FileStore.url(path).then((u) => { img.src = u; img.hidden = false; }).catch(() => { (img.closest('.cover') || img.closest('.prow-thumb'))?.remove(); img.closest('.prow-main')?.classList.remove('has-thumb'); });
   });
 }
 const fileRow = (path, name, size, extra = '') => html`<div class="item"><div class="item-main"><div class="item-title">${fileIcon(name)}${name}</div>
@@ -2279,7 +3005,8 @@ function safe(fn, lockEl) {
   try { r = fn(); } catch (e) { console.error(e); toast(e.message, 'error'); done(); return; }
   Promise.resolve(r).catch((e) => { console.error(e); toast(e.message, 'error'); }).finally(done);
 }
-const resetUi = () => { ui.editors = {}; ui.editor = null; ui.newDraft = null; ui.serverStatus = null; ui.serverStatusTried = false; ui.serverStatusErr = null; ui.ping = null; ui.storage = null; ui.storageTried = false; ui.storageErr = null; ui.roster = null; };
+const resetUi = () => { ui.editors = {}; ui.editor = null; ui.newDraft = null; ui.serverStatus = null; ui.serverStatusTried = false; ui.serverStatusErr = null; ui.ping = null; ui.storage = null; ui.storageTried = false; ui.storageErr = null; ui.roster = null;
+  ui.scratch = null; ui.picker = null; ui.pyEntry = null; if (ui.present) exitPresent(); };
 const Actions = {
   toggleMenu(el) {
     const open = document.body.classList.toggle('nav-open');
@@ -2362,14 +3089,84 @@ const Actions = {
   async runPy(el) {
     const out = document.getElementById('pyOut');
     el.disabled = true;
-    try { await runPython(el.dataset.id, document.getElementById('pyEntry').value, out, document.getElementById('pyStdin').value); }
+    try { await runPython(runFilesOf(Api.getProject(el.dataset.id)), document.getElementById('pyEntry').value, out, document.getElementById('pyStdin').value, document.getElementById('pyGfx')); }
     catch (e) { out.textContent = '오류: ' + e.message; }
     finally { el.disabled = false; }
   },
   stopPy() { stopPython(); },
   runHtml(el) {
+    const files = runFilesOf(Api.getProject(el.dataset.id));
+    const entry = files.some((f) => f.path === el.dataset.entry) ? el.dataset.entry : (files.find((f) => /\.html?$/i.test(f.path)) || {}).path;
+    if (!entry) throw new Error('실행할 HTML 파일이 없습니다.');
+    document.getElementById('htmlOut').srcdoc = buildHtmlDoc(files, entry);
+  },
+  enterPresent(el) { enterPresent(el.dataset.kind); },
+  async clearCover(el) {
+    if (!confirm('목록 대표 이미지를 지울까요?')) return;
+    await Api.setProjectCover(el.dataset.id, ''); renderKeepRun(); toast('대표 이미지를 지웠습니다.', 'ok');
+  },
+  async coverFromRun(el) {
+    const gfx = document.getElementById('pyGfx');
+    const canvas = gfx?.querySelector('canvas'); const img = gfx?.querySelector('img');
+    if (!canvas && !img) throw new Error('먼저 실행해서 turtle 그림이나 matplotlib 그래프를 만드세요.');
+    let blob;
+    if (canvas) {
+      // 배경색(CSS)까지 넣어 PNG 로 만든다
+      const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = canvas.style.backgroundColor || '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(canvas, 0, 0);
+      blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    } else blob = await (await fetch(img.src)).blob();
+    if (!blob) throw new Error('그림을 이미지로 바꾸지 못했습니다.');
+    const file = new File([blob], 'cover.png', { type: 'image/png' });
+    const path = await uploadFile(`cover/project/${el.dataset.id}/`, file);
+    await Api.setProjectCover(el.dataset.id, path); renderKeepRun(); toast('실행 결과 그림을 대표 이미지로 지정했습니다.', 'ok');
+  },
+  pickOpen(el) {
+    if (!(ui.picker && ui.picker.sessionId === el.dataset.id)) ui.picker = { sessionId: el.dataset.id, done: [], current: null };
+    render();
+    document.querySelector('.picker [data-act=pickPresenter]')?.focus({ preventScroll: true });
+    document.querySelector('.picker')?.scrollIntoView({ block: 'nearest' });
+  },
+  async pickPresenter(el) {
+    const s = Api.sessionById(el.dataset.id); const pk = ui.picker;
+    if (!s || !pk || pk.sessionId !== s.id) return;
+    const left = presenterPool(s).filter((x) => !pk.done.includes(x.user.id));
+    if (!left.length) return;
+    const pick = left[randInt(left.length)];
+    const nameEl = document.getElementById('pickerName');
+    // 이름이 빠르게 돌다가 멈춘다 (움직임 줄이기 설정이면 바로 보여 준다)
+    if (nameEl && left.length > 1 && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      nameEl.classList.remove('is-idle'); nameEl.classList.add('is-rolling');
+      for (let i = 0; i < 16; i++) {
+        nameEl.textContent = left[randInt(left.length)].user.name;
+        await new Promise((r) => setTimeout(r, 35 + i * i * 1.2));
+      }
+    }
+    pk.current = pick.user.id; pk.done.push(pick.user.id);
+    render();
+    document.querySelector('.picker [data-act=pickPresenter]')?.focus({ preventScroll: true });
+  },
+  pickReset() { if (ui.picker) { ui.picker.done = []; ui.picker.current = null; render(); } },
+  pickClose() { if (ui.present === 'picker') exitPresent(); ui.picker = null; render(); },
+  exitPresent() { exitPresent(); },
+  presentZoom(el) { zoomPresent(Number(el.dataset.d)); },
+  scratchOpen(el) {
     const p = Api.getProject(el.dataset.id);
-    document.getElementById('htmlOut').srcdoc = buildHtmlDoc(Api.headOf(p).files, el.dataset.entry);
+    const files = Api.headOf(p).files.map((f) => ({ path: f.path, content: f.content }));
+    const cur = files.find((f) => f.path === ui.pyEntry?.[p.id]) || files.find((f) => /(^|\/)main\.py$/i.test(f.path)) || files.find((f) => /\.(py|html?)$/i.test(f.path)) || files[0];
+    const old = ui.scratch;
+    if (old && old.projectId !== p.id) {
+      const op = Api.rawProject(old.projectId);
+      if (op && op.headVersionId === old.baseId && !sameFileSet(old.files, Api.headOf(op).files) && !confirm(`「${op.title}」에서 고치던 내용(저장 안 됨)이 있습니다. 버리고 이 프로젝트를 고칠까요?`)) return;
+    }
+    ui.scratch = { projectId: p.id, baseId: p.headVersionId, files, current: cur?.path };
+    renderKeepRun();
+    document.querySelector('.scratch-text')?.focus({ preventScroll: true });
+  },
+  scratchClose(el) {
+    const sc = scratchOf(Api.getProject(el.dataset.id));
+    if (sc && !sameFileSet(sc.files, Api.headOf(Api.getProject(el.dataset.id)).files) && !confirm('고친 내용을 버리고 원래 코드로 돌아갈까요?')) return;
+    ui.scratch = null; renderKeepRun();
   },
   edSelect(el) { ui.editor.current = el.dataset.path; render(); },
   edAdd() {
@@ -2448,6 +3245,8 @@ const Actions = {
 const Changes = {
   submitForm(el) { el.form?.requestSubmit(); },
   pickVersion(el) { go(`#/p/${el.dataset.id}?v=${el.value}`); },
+  pyEntry(el) { (ui.pyEntry = ui.pyEntry || {})[el.dataset.id] = el.value; },
+  scratchPick(el) { if (ui.scratch) { ui.scratch.current = el.value; renderKeepRun(); document.querySelector('.scratch-text')?.focus({ preventScroll: true }); } },
   edUpload(el) { const files = [...el.files]; el.value = ''; return editorAddFiles(files); },
   async setPerm(el) {
     try { await Api.setRolePermission(el.dataset.role, el.dataset.perm, el.checked); }
@@ -2464,7 +3263,21 @@ const Changes = {
   async setGen(el) { await Api.setUserGeneration(el.dataset.id, el.value); toast('기수를 저장했습니다.', 'ok'); },
 };
 const Inputs = {
-  edText(el) { const f = ui.editor.files.find((x) => x.path === ui.editor.current); if (f) f.content = el.value; },
+  edText(el) {
+    if (el.dataset.input === 'scratchText') { Inputs.scratchText(el); return; }
+    const f = ui.editor.files.find((x) => x.path === ui.editor.current); if (f) f.content = el.value;
+  },
+  scratchText(el) {
+    const f = ui.scratch?.files.find((x) => x.path === el.dataset.path); if (!f) return;
+    f.content = el.value;
+    const b = document.getElementById('scratchBadge');
+    const p = Api.getProject(ui.scratch.projectId);
+    if (b && p) {
+      const changed = !sameFileSet(ui.scratch.files, Api.headOf(p).files);
+      b.classList.toggle('badge-warn', changed);
+      b.lastChild.textContent = changed ? '고쳐 보는 중 · 아직 저장 안 됨' : '고쳐 보는 중 · 바뀐 내용 없음';
+    }
+  },
   edMessage(el) { if (ui.editor) ui.editor.message = el.value; },
   draft(el) { if (ui.newDraft) ui.newDraft[el.name] = el.value; },
 };
@@ -2498,6 +3311,27 @@ const Forms = {
       generation: fd.get('generation'), files: ui.editor.files });
     delete ui.editors.new; ui.editor = null; ui.newDraft = null;
     toast('업로드했습니다!', 'ok'); go(`#/p/${p.id}`);
+  },
+  /** [v2.4] 실행 화면에서 고친 코드 저장: 작성자는 새 버전, 다른 사람은 수정본을 만든 뒤 고친 내용을 첫 버전으로 올린다 */
+  async scratchSave(f, fd) {
+    const p = Api.getProject(f.dataset.id);
+    const sc = scratchOf(p);
+    if (!sc) throw new Error('원본이 그사이 바뀌어 고친 내용을 저장할 수 없습니다. 원래 코드로 돌아가 다시 시도하세요.');
+    if (sameFileSet(sc.files, Api.headOf(p).files)) throw new Error('바뀐 내용이 없습니다.');
+    if (f.dataset.mode === 'version') {
+      await Api.commitVersion(p.id, sc.files, fd.get('message'));
+      ui.scratch = null; toast('새 버전으로 저장했습니다.', 'ok'); go(`#/p/${p.id}/versions`);
+      return;
+    }
+    const np = await Api.forkProject(p.id, { title: fd.get('title'), description: '', kind: null, sessionId: null });
+    try { await Api.commitVersion(np.id, sc.files, '실행 화면에서 고친 내용'); }
+    catch (e) {
+      // 고친 내용은 새 수정본의 실행 탭으로 옮겨 다시 저장할 수 있게 한다
+      const head = Api.rawProject(np.id)?.headVersionId;
+      ui.scratch = head ? { projectId: np.id, baseId: head, files: sc.files, current: sc.current } : null;
+      toast('수정본은 만들었지만 고친 내용을 올리지 못했습니다. 실행 탭에서 다시 저장해 보세요: ' + e.message, 'err'); go(`#/p/${np.id}/run`); return;
+    }
+    ui.scratch = null; toast('고친 코드로 수정본을 만들었습니다.', 'ok'); go(`#/p/${np.id}`);
   },
   async commit(f, fd) {
     const key = ui.editor.key;
@@ -2661,6 +3495,17 @@ Object.assign(Forms, {
   async teamNew(f, fd) {
     const t = await Api.createTeam({ name: fd.get('name'), description: fd.get('description'), goal: fd.get('goal') });
     toast('팀을 만들었습니다. 이제 팀원을 초대해 보세요.', 'ok'); go(`#/team/${t.id}?tab=settings`);
+  },
+  async projectCover(f, fd) {
+    const file = fd.get('cover');
+    if (!file || !file.size) throw new Error('이미지 파일을 고르세요.');
+    if (!/\.(png|jpe?g|gif|webp)$/i.test(file.name)) throw new Error('png, jpg, gif, webp 이미지만 쓸 수 있습니다.');
+    const tr = uploadTracker(f, [file]);
+    try {
+      const path = await uploadFile(`cover/project/${f.dataset.id}/`, file, tr); tr.registering();
+      await Api.setProjectCover(f.dataset.id, path);
+    } finally { tr.close(); }
+    renderKeepRun(); toast('대표 이미지를 바꿨습니다.', 'ok');
   },
   async teamEdit(f, fd) {
     const id = f.dataset.id; const cover = fd.get('cover');
@@ -3153,6 +3998,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
+    if (ui.present) { exitPresent(); return; }
     if (e.target.classList?.contains('ed-text')) { edTabEscape = true; return; }
     document.querySelectorAll('details.dropdown[open]').forEach((d) => { d.removeAttribute('open'); d.querySelector('summary')?.focus(); });
     if (document.body.classList.contains('nav-open')) {
@@ -3190,7 +4036,7 @@ document.addEventListener('click', (e) => {
 });
 
 /** 편집 중인 화면은 다시 그리지 않는다 (입력 위치·스크롤 보존) */
-const isEditing = () => /^#\/(new|p\/[^/?]+\/edit|board\/new|post\/[^/?]+\/edit|teams\/new)/.test(location.hash) || !!document.querySelector('.cmt-form')
+const isEditing = () => /^#\/(new|p\/[^/?]+\/edit|board\/new|post\/[^/?]+\/edit|teams\/new)/.test(location.hash) || !!document.querySelector('.cmt-form, .scratch, .present-target')
   || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') && !!document.activeElement.closest('#app');
 
 if (Remote.enabled) {

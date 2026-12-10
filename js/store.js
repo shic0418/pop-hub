@@ -398,6 +398,16 @@ const Api = (() => {
     if (permission != null) { if (!PERMS.includes(permission)) fail('잘못된 허용 범위'); p.permission = permission; }
     Store.save();
   }
+  /** [v2.4] 목록 카드 대표 이미지 (작성자만). '' = 지우기 */
+  function setProjectCover(id, path) {
+    const u = requireActive(); const p = getProject(id);
+    if (p.deleted) fail('삭제된 프로젝트입니다.');
+    if (p.ownerId !== u.id) fail('작성자만 대표 이미지를 바꿀 수 있습니다.');
+    if (!path) { p.coverPath = null; Store.save(); return; }
+    if (!/\.(png|jpe?g|gif|webp)$/i.test(path)) fail('대표 이미지는 png, jpg, gif, webp 만 쓸 수 있습니다.');
+    verifyUpload(path, `cover/project/${id}/`, path);
+    p.coverPath = path; Store.save();
+  }
   function commitVersion(projectId, files, message) {
     const u = requireActive(); const p = getProject(projectId);
     if (p.deleted) fail('삭제된 프로젝트입니다.');
@@ -1668,13 +1678,14 @@ const Api = (() => {
   /* ---------- 저장 공간 관리 (데모: 브라우저에 저장된 파일 기준) ---------- */
   const STORAGE_LIMIT = 1073741824;
   const referencedPaths = () => new Set([...D().teamVersions.map((v) => v.path), ...D().postFiles.map((f) => f.path),
-    ...D().posts.map((p) => p.coverPath).filter(Boolean), ...D().teams.map((t) => t.coverPath).filter(Boolean)]);
+    ...D().posts.map((p) => p.coverPath).filter(Boolean), ...D().teams.map((t) => t.coverPath).filter(Boolean), ...D().projects.map((p) => p.coverPath).filter(Boolean)]);
   function storageLinked(path) {
     const v = D().teamVersions.find((x) => x.path === path);
     if (v) { const f = D().teamFiles.find((x) => x.id === v.fileId); const t = f && team(f.teamId); return `팀 파일 · ${t ? t.name : ''} / ${f ? f.name : ''}`; }
     const pf = D().postFiles.find((x) => x.path === path); if (pf) return `게시물 첨부 · ${rawPost(pf.postId)?.title || ''}`;
     const po = D().posts.find((x) => x.coverPath === path); if (po) return `게시물 대표 이미지 · ${po.title}`;
     const t = D().teams.find((x) => x.coverPath === path); if (t) return `팀 대표 이미지 · ${t.name}`;
+    const pj = D().projects.find((x) => x.coverPath === path); if (pj) return `프로젝트 대표 이미지 · ${pj.title}`;
     return null;
   }
   function storageUsage() {
@@ -1712,7 +1723,7 @@ const Api = (() => {
   return {
     me, isStaff, isAdmin, isOwner, hasRole, hasPerm, canServerDetail, roleLabel, login, logout, user, listUsers, approveUser, rejectUser, setUserStatus, setUserGeneration,
     settings, updateSettings, rawProject, canSee, getProject, listProjects, generations, childrenOf, treeOf, lineage, contributors,
-    versionsOf, getVersion, headOf, versionNumber, createProject, updateProjectInfo, commitVersion,
+    versionsOf, getVersion, headOf, versionNumber, createProject, updateProjectInfo, setProjectCover, commitVersion,
     forkCheck, forkProject, requestFork, forkRequestsFor, resolveForkRequest, canResolveFor, syncFromParent, setSessionStarter, FORK_KINDS,
     deleteProject, setHidden, mergeRequestsTo, mergeRequestsFrom, createMergeRequest, resolveMergeRequest,
     commentsOf, addComment, deleteComment, report, listReports, resolveReport, hiddenProjects,

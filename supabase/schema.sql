@@ -91,6 +91,8 @@ create index if not exists versions_project_idx on public.versions (project_id);
 alter table public.projects add column if not exists fork_kind text
   check (fork_kind in ('feature', 'fix', 'design', 'practice', 'assignment'));
 alter table public.projects add column if not exists synced_parent_version_id uuid;
+-- [v2.4] 목록 카드에 보일 대표 이미지 (Storage 경로 cover/project/<프로젝트 id>/...)
+alter table public.projects add column if not exists cover_path text;
 -- (기존 수정본의 값 채우기는 아래 private.migrations 표를 만든 뒤 한 번만 한다)
 
 create table if not exists public.merge_requests (
@@ -947,6 +949,24 @@ begin
     if p_permission not in ('free', 'approval', 'view') then raise exception '잘못된 허용 범위'; end if;
     update projects set permission = p_permission where id = p_id;
   end if;
+end $$;
+
+-- [v2.4] 목록 카드 대표 이미지 지정 (작성자만). p_path: '' = 지우기. 이전 이미지는 고아 파일이 되어 관리 화면에서 정리한다.
+create or replace function public.set_project_cover(p_id uuid, p_path text) returns void
+language plpgsql security definer set search_path = public as $$
+declare u profiles; p projects;
+begin
+  u := private.require_active();
+  p := private.get_project(p_id);
+  if p.deleted then raise exception '삭제된 프로젝트입니다.'; end if;
+  if p.owner_id <> u.id then raise exception '작성자만 대표 이미지를 바꿀 수 있습니다.'; end if;
+  if coalesce(p_path, '') = '' then
+    update projects set cover_path = null where id = p_id;
+    return;
+  end if;
+  if lower(p_path) !~ '\.(png|jpe?g|gif|webp)$' then raise exception '대표 이미지는 png, jpg, gif, webp 만 쓸 수 있습니다.'; end if;
+  perform private.verify_upload(p_path, 'cover/project/' || p_id || '/', p_path);
+  update projects set cover_path = p_path where id = p_id;
 end $$;
 
 create or replace function public.commit_version(p_project uuid, p_files jsonb, p_message text) returns uuid
@@ -1967,6 +1987,7 @@ language sql stable security definer set search_path = public as $$
      and not exists (select 1 from post_files where path = p_name)
      and not exists (select 1 from posts where cover_path = p_name)
      and not exists (select 1 from team_projects where cover_path = p_name)
+     and not exists (select 1 from projects where cover_path = p_name)
 $$;
 -- [v2.2] 삭제된 팀은 관리자 외에는 (팀원·운영진도) 작업 공간을 볼 수 없다
 create or replace function private.can_view_team(p_team uuid) returns boolean
@@ -2019,6 +2040,12 @@ begin
     return private.can_view_team(v_id)
         or exists (select 1 from team_file_versions v join team_files f on f.id = v.file_id
                     where v.path = p_name and f.team_id = v_id and private.version_is_public_final(v.id));
+  elsif k = 'cover' and split_part(p_name, '/', 2) = 'project' then
+    -- [v2.4] 프로젝트 대표 이미지: 그 프로젝트를 볼 수 있으면 등록된 이미지를, 작성자·운영진은 등록 전 파일도 본다
+    v_id := private.uuid_or_null(split_part(p_name, '/', 3));
+    if v_id is null or not private.can_see(v_id) then return false; end if;
+    return exists (select 1 from projects where id = v_id
+                     and (owner_id = private.my_member_id() or private.is_staff() or (cover_path = p_name and not deleted)));
   elsif k = 'cover' then
     if split_part(p_name, '/', 2) <> 'team' then return false; end if;
     v_id := private.uuid_or_null(split_part(p_name, '/', 3));
@@ -2043,8 +2070,14 @@ language plpgsql stable security definer set search_path = public as $$
 declare k text := split_part(p_name, '/', 1); v_id uuid; t team_projects;
 begin
   if private.my_status() is distinct from 'active' then return false; end if;
-  if not (p_name ~ '^(team|post)/[0-9a-f-]{36}/[^/]+$' or p_name ~ '^cover/team/[0-9a-f-]{36}/[^/]+$') then return false; end if;
+  if not (p_name ~ '^(team|post)/[0-9a-f-]{36}/[^/]+$' or p_name ~ '^cover/(team|project)/[0-9a-f-]{36}/[^/]+$') then return false; end if;
   if p_name ~ '(\.\.|\\)' or length(p_name) > 400 or private.is_blocked_name(p_name) then return false; end if;
+  if k = 'cover' and split_part(p_name, '/', 2) = 'project' then
+    -- [v2.4] 프로젝트 대표 이미지는 작성자만 올린다 (이미지 형식만)
+    v_id := private.uuid_or_null(split_part(p_name, '/', 3));
+    return lower(p_name) ~ '\.(png|jpe?g|gif|webp)$'
+       and exists (select 1 from projects where id = v_id and owner_id = private.my_member_id() and not deleted);
+  end if;
   if k in ('team', 'cover') then
     v_id := private.uuid_or_null(split_part(p_name, '/', case when k = 'team' then 2 else 3 end));
     select * into t from team_projects where id = v_id and deleted_at is null;
@@ -3090,7 +3123,8 @@ begin
                             (select '팀 파일 · ' || t.name || ' / ' || f.name from team_file_versions v join team_files f on f.id = v.file_id join team_projects t on t.id = f.team_id where v.path = o.name limit 1),
                             (select '게시물 첨부 · ' || p.title from post_files pf join posts p on p.id = pf.post_id where pf.path = o.name limit 1),
                             (select '게시물 대표 이미지 · ' || p.title from posts p where p.cover_path = o.name limit 1),
-                            (select '팀 대표 이미지 · ' || t.name from team_projects t where t.cover_path = o.name limit 1)) linked
+                            (select '팀 대표 이미지 · ' || t.name from team_projects t where t.cover_path = o.name limit 1),
+                            (select '프로젝트 대표 이미지 · ' || p.title from projects p where p.cover_path = o.name limit 1)) linked
                           from storage.objects o where o.bucket_id = 'pop-files'
                          order by 2 desc, o.name limit 20) y $q$ into v_big;
     execute $q$ select coalesce(jsonb_agg(jsonb_build_object('path', name, 'size', size, 'created_at', created_at, 'deletable', created_at < now() - interval '24 hours') order by created_at, name), '[]'::jsonb)
