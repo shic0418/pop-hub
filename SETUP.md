@@ -91,6 +91,7 @@ window.APP_CONFIG = {
 ## 현재 배포 상태 (POP-Hub)
 - 사이트 주소: https://shic0418.github.io/pop-hub/ (GitHub 저장소 `shic0418/pop-hub`의 `main` 브랜치를 GitHub Pages로 배포)
 - **스키마 적용**: Supabase SQL Editor 대신 GitHub → Actions → **apply-schema** → Run workflow(브랜치 선택, confirm 칸에 `apply`)로도 `supabase/schema.sql` 을 운영 DB 에 적용할 수 있습니다. backup 과 같은 `SUPABASE_DB_URL` 비밀값을 쓰고, 한 트랜잭션이라 오류가 나면 아무것도 바뀌지 않습니다. 적용 전에 backup 워크플로를 먼저 돌려 두세요.
+- **예전 백업 스키마 정리**: Actions → **backup-schemas** → action `list` 로 DB 안의 `backup_YYYYMMDD…` 스키마와 크기를 확인하고, 필요 없으면 action `drop` + schemas 칸에 이름(쉼표 구분) + confirm 칸에 `drop` 으로 지웁니다. 되돌릴 수 없고, 주간 backup(pg_dump)에는 이 스키마가 들어 있지 않습니다.
 - 코드를 고친 뒤 `git push` 하면 1~2분 뒤 자동으로 반영됩니다. 화면이 예전 그대로면 Ctrl+Shift+R로 새로고침하세요.
 - Supabase **Site URL**: 위 사이트 주소 / **Redirect URLs**: 사이트 주소와 `http://localhost:5173/**`
 - Google 로그인 앱: **프로덕션(게시됨)** 상태. 홈페이지·개인정보처리방침(`privacy.html`)·승인된 도메인(`shic0418.github.io`) 등록됨
@@ -213,7 +214,7 @@ select private.emergency_grant_owner('POP-0001');   -- 해당 회원 번호의 �
   - 데이터가 아주 많아지면 "버전 이력은 열 때 받기"로 바꾸는 것을 권합니다.
 
 ## 6. 개발자용 테스트
-- `tests/schema-test.mjs`: 서버 SQL의 권한 규칙과 CSV 파서 **791가지**를 로컬 Postgres(PGlite)로 검사합니다. 직책·계정 연결·운영 연도·서버 상태, 옛 구조 DB 의 마이그레이션(두 번 적용해도 안전)에 더해 2단계의 Storage 정책(가짜 `storage` 스키마로 실제 정책을 실행), 팀 프로젝트·제작자 확인 흐름·게시판·공지·과거 연도 읽기 전용에 더해 3단계(팀 삭제·복구가 행·Storage 에서 숨겨지는지, 우수 작업물, CSV 분류·멱등·가입 연결, Storage 삭제 정책, 차시 일괄 편집)와 v2.3(수정 종류, 원본 업데이트 알림·가져오기, 차시 과제 시작 코드), v2.4(프로젝트 대표 이미지 Storage 정책)까지 포함합니다.
+- `tests/schema-test.mjs`: 서버 SQL의 권한 규칙과 CSV 파서 **801가지**를 로컬 Postgres(PGlite)로 검사합니다. 직책·계정 연결·운영 연도·서버 상태, 옛 구조 DB 의 마이그레이션(두 번 적용해도 안전)에 더해 2단계의 Storage 정책(가짜 `storage` 스키마로 실제 정책을 실행), 팀 프로젝트·제작자 확인 흐름·게시판·공지·과거 연도 읽기 전용에 더해 3단계(팀 삭제·복구가 행·Storage 에서 숨겨지는지, 우수 작업물, CSV 분류·멱등·가입 연결, Storage 삭제 정책, 차시 일괄 편집)와 v2.3(수정 종류, 원본 업데이트 알림·가져오기, 차시 과제 시작 코드), v2.4(프로젝트 대표 이미지 Storage 정책, 수정 종류 바꾸기)까지 포함합니다.
   ```
   npm install @electric-sql/pglite
   node tests/schema-test.mjs

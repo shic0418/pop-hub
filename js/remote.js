@@ -220,6 +220,7 @@ const Remote = (() => {
       p_generation: num(o.generation), p_files: plainFiles(o.files), p_message: o.message || null,
     }),
     setProjectCover: (id, path) => rpc('set_project_cover', { p_id: id, p_path: path || '' }),
+    setForkKind: (id, kind) => rpc('set_fork_kind', { p_id: id, p_kind: kind || '' }),
     updateProjectInfo: (id, o) => rpc('update_project_info', {
       p_id: id, p_title: o.title ?? null, p_description: o.description ?? null, p_permission: o.permission ?? null,
       p_generation: o.generation === undefined ? null : String(o.generation ?? ''),

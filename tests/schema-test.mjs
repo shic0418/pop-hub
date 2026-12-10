@@ -1893,6 +1893,35 @@ ok(r.err?.includes('수정할 차시'), '빈 목록은 거절');
   ok(!r.err && await objCount(TX, c1) === 0, '숨긴 프로젝트의 대표 이미지는 다른 부원이 못 봄');
 }
 
+// 38c. [v2.4] 수정 종류 나중에 바꾸기
+{
+  const one = async (sql, params = []) => (await db.query(sql, params)).rows[0];
+  let r = await as(TM, `select create_project('종류 원본', '', 'free', 3, $1::jsonb) id`, [JSON.stringify([{ path: 'README.md', content: '# k' }, { path: 'main.py', content: 'x' }])]);
+  const KO = r.rows?.[0]?.id;
+  r = await as(TX, `select fork_project($1, '종류 수정본', null, 'feature', null) id`, [KO]);
+  const KF = r.rows?.[0]?.id;
+  ok(!!KO && !!KF, '수정 종류 테스트용 원본·수정본 (' + (r.err || '') + ')');
+  const kindOf = async () => (await one(`select fork_kind k from projects where id = $1`, [KF])).k;
+  r = await as(TX, `select set_fork_kind($1, 'fix')`, [KF]);
+  ok(!r.err && await kindOf() === 'fix', '작성자는 수정 종류를 바꿈');
+  r = await as(TM, `select set_fork_kind($1, 'design')`, [KF]);
+  ok(r.err?.includes('작성자 또는 운영진'), '다른 부원은 못 바꿈');
+  r = await as(TX, `select set_fork_kind($1, 'nope')`, [KF]);
+  ok(r.err?.includes('잘못된 수정 종류'), '없는 종류는 거절');
+  r = await as(TX, `select set_fork_kind($1, 'assignment')`, [KF]);
+  ok(r.err?.includes('운영진만'), '작성자는 "차시 과제"를 붙일 수 없음');
+  r = await as(ST, `select set_fork_kind($1, 'assignment')`, [KF]);
+  ok(!r.err && await kindOf() === 'assignment', '운영진은 "차시 과제"를 붙임');
+  r = await as(TX, `select set_fork_kind($1, 'fix')`, [KF]);
+  ok(r.err?.includes('운영진만') && await kindOf() === 'assignment', '작성자는 "차시 과제"를 뗄 수 없음');
+  r = await as(ST, `select set_fork_kind($1, '')`, [KF]);
+  ok(!r.err && await kindOf() === null, '운영진은 종류를 지움');
+  r = await as(TX, `select set_fork_kind($1, 'practice')`, [KF]);
+  ok(!r.err && await kindOf() === 'practice', '지운 뒤 작성자가 다시 고름');
+  r = await as(TM, `select set_fork_kind($1, 'fix')`, [KO]);
+  ok(r.err?.includes('원본 프로젝트'), '원본에는 수정 종류 없음');
+}
+
 // 39. 클라이언트 CSV 파서 (js/util.js 의 parseRosterCsv)
 {
   const vm = await import('node:vm');
