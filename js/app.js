@@ -53,7 +53,9 @@ function vMsg(v) {
   if (!v || !v.forkedFromVersionId) return v ? v.message : '';
   const proj = Api.rawProject(v.projectId);
   const src = proj && proj.parentId ? Api.rawProject(proj.parentId) : null;
-  return deletedForMe(src) ? '삭제된 원본에서 수정본 생성' : v.message;
+  if (deletedForMe(src)) return '삭제된 원본에서 수정본 생성';
+  if (src && src.hidden && !Api.isStaff(Api.me())) return '숨김 처리된 원본에서 수정본 생성';
+  return v.message;
 }
 function projTitle(p) {
   if (!p) return '(없음)';
@@ -112,6 +114,7 @@ function countChangedLines(aText, bText) {
  * 반영 요청으로 들어온 줄은 그 수정본 쪽 기록까지 따라간다. 볼 수 없는(숨김·삭제) 원본에서는 멈춘다. */
 const blameCache = new Map();
 const BLAME_MAX_VERSIONS = 300;
+const BLAME_EXACT_CELLS = 1000000; // 이보다 큰 변경 구간은 같은 내용의 줄을 차례로 짝지어 대략 계산
 /** 이 사용자가 기록을 따라갈 수 있는 버전인가 (숨김·삭제 프로젝트는 운영진만) */
 function canTraceVersion(ver) {
   if (!ver) return false;
@@ -119,45 +122,84 @@ function canTraceVersion(ver) {
   if (!proj) return false;
   return !(proj.deleted || proj.hidden) || Api.isStaff(Api.me());
 }
-function prevVersionOf(ver) {
-  const vs = Store.db.versions.filter((x) => x.projectId === ver.projectId).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || String(a.id).localeCompare(String(b.id)));
-  const i = vs.findIndex((x) => x.id === ver.id);
-  if (i > 0) return { ver: vs[i - 1] };
-  const up = versionOrNull(ver.forkedFromVersionId);
+/** 캐시가 유효한 조건: 같은 사용자·권한, 같은 버전 목록, 같은 숨김·삭제 상태 */
+function blameToken() {
+  const me = Api.me();
+  const gone = Store.db.projects.filter((x) => x.hidden || x.deleted).map((x) => x.id + (x.hidden ? 'h' : 'd')).join(',');
+  return `${me ? me.id : ''}|${Api.isStaff(me) ? 1 : 0}|${Store.db.versions.length}|${gone}`;
+}
+/** 프로젝트별 버전 순서 (만든 시각, 같으면 목록에 들어온 순서) */
+function versionOrder() {
+  const byProj = new Map();
+  Store.db.versions.forEach((v, i) => { if (!byProj.has(v.projectId)) byProj.set(v.projectId, []); byProj.get(v.projectId).push([v, i]); });
+  const idx = new Map();
+  byProj.forEach((arr) => {
+    arr.sort((x, y) => x[0].createdAt.localeCompare(y[0].createdAt) || x[1] - y[1]);
+    arr.forEach(([v], k) => idx.set(v.id, { list: arr, k }));
+  });
+  return idx;
+}
+function prevVersionOf(ver, order) {
+  const o = order.get(ver.id);
+  if (o && o.k > 0) return { ver: o.list[o.k - 1][0] };
   if (!ver.forkedFromVersionId) return null;
+  const up = versionOrNull(ver.forkedFromVersionId);
   return canTraceVersion(up) ? { ver: up } : { blocked: true };
 }
-/** prev → cur 줄 맞추기: cur 의 각 줄(0부터)이 prev 의 몇 번째 줄과 같은지 (-1 = 새로 쓴 줄) */
+/** prev → cur 줄 맞추기: cur 의 각 줄(0부터)이 prev 의 몇 번째 줄과 같은지 (-1 = 새로 쓴 줄). 너무 크면 대략 계산 */
 function alignLines(prevText, curText) {
-  const map = new Array(curText.split('\n').length).fill(-1);
-  diffLines(prevText, curText).forEach((o) => { if (o.t === 'eq') map[o.b - 1] = o.a - 1; });
-  return map;
+  const a = prevText.split('\n'), b = curText.split('\n');
+  const map = new Array(b.length).fill(-1);
+  let s0 = 0;
+  while (s0 < a.length && s0 < b.length && a[s0] === b[s0]) { map[s0] = s0; s0++; }
+  let ea = a.length, eb = b.length;
+  while (ea > s0 && eb > s0 && a[ea - 1] === b[eb - 1]) { ea--; eb--; map[eb] = ea; }
+  const n = ea - s0, m = eb - s0;
+  if (!n || !m) return { map, approx: false };
+  if (n * m <= BLAME_EXACT_CELLS) {
+    diffLines(a.slice(s0, ea).join('\n'), b.slice(s0, eb).join('\n')).forEach((o) => { if (o.t === 'eq') map[s0 + o.b - 1] = s0 + o.a - 1; });
+    return { map, approx: false };
+  }
+  // 같은 내용의 줄을 위에서부터 차례로 짝짓는다 (순서가 뒤바뀌지 않게)
+  const where = new Map();
+  for (let i = s0; i < ea; i++) { if (!where.has(a[i])) where.set(a[i], []); where.get(a[i]).push(i); }
+  let last = s0 - 1;
+  for (let j = s0; j < eb; j++) {
+    const q = where.get(b[j]); if (!q) continue;
+    while (q.length && q[0] <= last) q.shift();
+    if (q.length) { map[j] = q.shift(); last = map[j]; }
+  }
+  return { map, approx: true };
 }
 function fileTextOf(ver, path) {
   const f = ver && ver.files.find((x) => x.path === path);
   return f ? f.content : null;
 }
-function blameFile(v, path, depth = 0) {
-  const key = v.id + '|' + path;
-  if (blameCache.has(key)) return blameCache.get(key);
+function blameFile(v, path, depth = 0, order = null) {
+  const key = blameToken() + '|' + v.id + '|' + path;
+  if (!depth && blameCache.has(key)) return blameCache.get(key);
+  order = order || versionOrder();
   const text = fileTextOf(v, path) ?? '';
   const result = new Array(text.split('\n').length).fill(null);
   let map = result.map((_, i) => i); // 지금 보고 있는 버전의 줄 → 대상 파일의 줄
-  let ver = v; let curText = text; let steps = 0; let truncated = false;
+  let ver = v; let curText = text; let steps = 0; let stop = null; let approx = false;
   while (ver) {
-    const back = steps < BLAME_MAX_VERSIONS ? prevVersionOf(ver) : null;
-    if (!back || back.blocked) { truncated = !!(back && back.blocked) || steps >= BLAME_MAX_VERSIONS; break; }
+    if (steps >= BLAME_MAX_VERSIONS) { stop = 'limit'; break; }
+    const back = prevVersionOf(ver, order);
+    if (!back) break;
+    if (back.blocked) { stop = 'hidden'; break; }
     const prevText = fileTextOf(back.ver, path);
     if (prevText == null) break; // 이 버전에서 파일이 처음 생김
-    const align = alignLines(prevText, curText);
+    const al = alignLines(prevText, curText); approx = approx || al.approx;
     // 반영 요청 버전: 새로 들어온 줄은 그 수정본의 기록으로 찾는다 (파일 내용이 같을 때)
-    const mr = ver.mergeRequestId ? (Store.db.mergeRequests || []).find((m) => m.id === ver.mergeRequestId) : null;
+    const mr = ver.mergeRequestId ? (Store.db.mergeRequests || []).find((x) => x.id === ver.mergeRequestId) : null;
     const from = mr && depth < 4 ? versionOrNull(mr.fromVersionId) : null;
-    const fromBlame = from && canTraceVersion(from) && fileTextOf(from, path) === curText ? blameFile(from, path, depth + 1) : null;
+    const fromBlame = from && canTraceVersion(from) && fileTextOf(from, path) === curText ? blameFile(from, path, depth + 1, order) : null;
+    if (fromBlame?.approx) approx = true;
     const next = new Array(prevText.split('\n').length).fill(null);
     map.forEach((t, i) => {
       if (t == null) return;
-      if (align[i] >= 0) next[align[i]] = t;
+      if (al.map[i] >= 0) next[al.map[i]] = t;
       else result[t] = fromBlame?.lines[i] || ver;
     });
     map = next; ver = back.ver; curText = prevText; steps++;
@@ -165,9 +207,11 @@ function blameFile(v, path, depth = 0) {
   }
   // 남은 줄은 거슬러 올라간 가장 오래된 버전에서 쓴 것으로 본다
   if (ver) map.forEach((t) => { if (t != null) result[t] = ver; });
-  const out = { lines: result, truncated, oldest: ver };
-  if (blameCache.size > 200) blameCache.clear();
-  blameCache.set(key, out);
+  const out = { lines: result, stop, approx };
+  if (!depth) {
+    if (blameCache.size > 100) blameCache.delete(blameCache.keys().next().value);
+    blameCache.set(key, out);
+  }
   return out;
 }
 // 파일의 줄 수 (끝의 줄바꿈 하나는 줄로 세지 않는다)
@@ -553,7 +597,7 @@ function tabCode(p, q) {
       </div>
     </div>
     <aside class="file-side" aria-label="파일 목록">
-      ${fileTree(files, path, (f) => `#/p/${p.id}?${vq}file=${encodeURIComponent(f.path)}`)}
+      ${fileTree(files, path, (f) => `#/p/${p.id}?${vq}file=${encodeURIComponent(f.path)}${q.blame === '1' ? '&blame=1' : ''}`)}
     </aside>
     <div class="code-main">
       ${path ? codeView(p, v, files.find((f) => f.path === path), q)
@@ -598,16 +642,21 @@ function codeView(p, v, file, q) {
   };
   const blameSummary = () => {
     const count = new Map();
-    bl.lines.forEach((bv) => { if (bv) count.set(bv.authorId, (count.get(bv.authorId) || 0) + 1); });
-    const total = bl.lines.length || 1;
+    // 끝 줄바꿈 뒤의 빈 줄은 세지 않는다
+    const real = bl.lines.length > 1 && file.content.endsWith('\n') ? bl.lines.slice(0, -1) : bl.lines;
+    real.forEach((bv) => { if (bv) count.set(bv.authorId, (count.get(bv.authorId) || 0) + 1); });
+    const total = real.length || 1;
     return html`<div class="bl-summary"><span class="faint xs">각 줄을 처음 쓴 사람 (원본까지 거슬러 찾음)</span>
       ${[...count.entries()].sort((x, y) => y[1] - x[1]).map(([id, n]) => html`<span class="bl-chip" style="--who:${avatarColor(id)}">${avatar(Api.user(id))}${Api.user(id).name}<span class="num faint">${n}줄 · ${Math.round((n / total) * 100)}%</span></span>`)}
-      ${bl.truncated ? html`<span class="faint xs">그 이전 원본은 볼 수 없어서, 거기서 온 줄은 볼 수 있는 가장 오래된 버전의 작성자로 표시합니다.</span>` : ''}</div>`;
+      ${bl.stop === 'hidden' ? html`<span class="faint xs">그 이전 원본은 볼 수 없어서, 거기서 온 줄은 볼 수 있는 가장 오래된 버전의 작성자로 표시합니다.</span>` : ''}
+      ${bl.stop === 'limit' ? html`<span class="faint xs">버전이 너무 많아 최근 ${BLAME_MAX_VERSIONS}개 버전까지만 거슬러 올라갔습니다.</span>` : ''}
+      ${bl.approx ? html`<span class="faint xs">크게 바뀐 구간이 있어 일부 줄은 대략 계산했습니다.</span>` : ''}
+      <span class="faint xs">파일 이름을 바꾸면 그 버전부터 새로 쓴 줄로 보고, [원본 변경 가져오기]로 받은 줄은 가져온 사람으로 표시됩니다.</span></div>`;
   };
   return html`
     <div class="panel-head"><span class="title ellipsis">${fileIcon(file.path)}${file.path}</span>
       <span class="row" style="gap:8px"><span class="faint xs">${file.content.split('\n').length}줄 · ${fmtSize(byteSize(file.content))}${canComment ? ' · 줄 번호를 눌러 댓글' : ''}</span>
-        <a class="btn btn-sm ${blameOn ? '' : 'btn-tertiary'}" href="${blameOn ? plain : plain + '&blame=1'}" ${blameOn ? raw('aria-pressed="true"') : raw('aria-pressed="false"')}>${icon('UserRoundPen', 14)}줄별 작성자</a></span></div>
+        <a class="btn btn-sm ${blameOn ? '' : 'btn-tertiary'}" href="${blameOn ? plain : plain + '&blame=1'}" ${blameOn ? raw('aria-current="true"') : ''}>${icon('UserRoundPen', 14)}줄별 작성자</a></span></div>
     ${blameOn ? blameSummary() : ''}
     <div class="code-scroll"><table class="code hljs ${blameOn ? 'with-blame' : ''}">${lines.map((l, i) => {
       const n = i + 1;
@@ -659,19 +708,28 @@ function renderTreeGraph(rootId, currentId) {
   // 자리 잡기: 잎은 위에서부터 차례로, 부모는 자식들의 가운데
   const pos = new Map(); let leaf = 0; let maxDepth = 0;
   const place = (x, d, seen) => {
-    if (seen.has(x.id)) return 0; seen.add(x.id);
+    if (seen.has(x.id)) return null; seen.add(x.id);
     maxDepth = Math.max(maxDepth, d);
-    const ch = kids[x.id] || [];
-    let y;
-    if (!ch.length) y = leaf++;
-    else { const ys = ch.map((c) => place(c, d + 1, seen)); y = (Math.min(...ys) + Math.max(...ys)) / 2; }
+    const ys = (kids[x.id] || []).map((c) => place(c, d + 1, seen)).filter((y) => y != null);
+    const y = ys.length ? (Math.min(...ys) + Math.max(...ys)) / 2 : leaf++;
     pos.set(x.id, { x: PAD + d * (NW + GX), y: PAD + y * (NH + GY), d });
     return y;
   };
-  place(root, 0, new Set());
+  const seen = new Set();
+  place(root, 0, seen);
+  // 원본 자리가 없어 이어지지 않는 프로젝트도 빠뜨리지 않고 아래쪽에 따로 그린다
+  all.filter((x) => !seen.has(x.id) && !(x.parentId && all.some((y) => y.id === x.parentId))).forEach((x) => place(x, 0, seen));
   const W = PAD * 2 + (maxDepth + 1) * NW + maxDepth * GX;
   const H = PAD * 2 + Math.max(1, leaf) * NH + Math.max(0, leaf - 1) * GY;
-  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+  // 글자 폭(한글 ≈ 1em, 영문 ≈ 0.6em)으로 재서 상자 안에 들어가게 자른다
+  const cw = (ch, size) => (/[\u1100-\u11ff\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/.test(ch) ? size : /[\u{1F000}-\u{1FFFF}]/u.test(ch) ? size * 1.2 : size * 0.6);
+  const textW = (str, size) => [...str].reduce((w, ch) => w + cw(ch, size), 0);
+  const fit = (str, px, size) => {
+    if (textW(str, size) <= px) return str;
+    let w = size; const out = [];
+    for (const ch of str) { w += cw(ch, size); if (w > px) break; out.push(ch); }
+    return out.join('') + '…';
+  };
   // 원본에서 현재 프로젝트까지 이어지는 선을 강조한다
   const onPath = new Set(); const byId = new Map(all.map((x) => [x.id, x]));
   for (let c = byId.get(currentId); c && !onPath.has(c.id); c = byId.get(c.parentId)) onPath.add(c.id);
@@ -686,17 +744,26 @@ function renderTreeGraph(rootId, currentId) {
     const owner = !gone && x.ownerId ? Api.user(x.ownerId) : null;
     const st = !gone && x.parentId ? forkLineStats(x) : null;
     const title = gone ? (x.deleted ? '삭제된 프로젝트' : '숨김 처리된 프로젝트') : x.title;
-    const sub = owner ? `${owner.name}${x.forkKind ? ' · ' + (FORK_KIND_LABEL[x.forkKind] || '') : x.parentId ? '' : ' · 원본'}` : '';
+    const kind = x.forkKind && FORK_KIND_LABEL[x.forkKind];
+    const sub = owner ? `${owner.name}${kind ? ' · ' + kind : x.parentId ? '' : ' · 원본'}` : '';
     const stat = st && (st.plus || st.minus) ? `${st.approx ? '약 ' : ''}+${st.plus} −${st.minus}` : '';
     const cls = `tg-node ${x.parentId ? '' : 'is-root'} ${x.id === currentId ? 'is-current' : ''} ${gone ? 'is-gone' : ''} ${x.deleted && staff ? 'is-deleted' : ''}`;
     const body = html`<rect x="${nx}" y="${ny}" width="${NW}" height="${NH}" rx="8"/>
       ${owner ? html`<circle cx="${nx + 18}" cy="${ny + NH / 2}" r="9" style="fill:${avatarColor(owner.id)}"/><text class="tg-ini" x="${nx + 18}" y="${ny + NH / 2 + 4}" text-anchor="middle">${(owner.name || '?')[0]}</text>` : ''}
-      <text class="tg-title" x="${nx + (owner ? 34 : 12)}" y="${ny + 22}">${cut(title, owner ? 13 : 15)}</text>
-      <text class="tg-sub" x="${nx + (owner ? 34 : 12)}" y="${ny + 40}">${cut(sub, 12)}${stat ? html`<tspan class="tg-stat" dx="6">${stat}</tspan>` : ''}</text>`;
+      <text class="tg-title" x="${nx + (owner ? 34 : 12)}" y="${ny + 22}">${fit(title, NW - (owner ? 34 : 12) - 10, 13)}</text>
+      <text class="tg-sub" x="${nx + (owner ? 34 : 12)}" y="${ny + 40}">${fit(sub, NW - (owner ? 34 : 12) - 10 - (stat ? textW(stat, 11) + 8 : 0), 11)}</text>
+      ${stat ? html`<text class="tg-sub tg-stat" x="${nx + NW - 10}" y="${ny + 40}" text-anchor="end">${stat}</text>` : ''}`;
     return gone ? html`<g class="${cls}"><title>${title}</title>${body}</g>`
       : html`<a class="${cls}" href="#/p/${x.id}/tree?view=graph" aria-label="${x.title}${owner ? ' · ' + owner.name : ''}${x.id === currentId ? ' (현재)' : ''}"><title>${x.title}${owner ? ' · ' + owner.name : ''} · ${fmtDate(x.createdAt).slice(0, 10)}</title>${body}</a>`;
   });
-  return html`<div class="tg-scroll"><svg class="tg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="--gw:${W}px" role="group" aria-label="계보 그림 · 프로젝트 ${pos.size}개">
+  // 현재 프로젝트가 보이도록 그림 안에서만 스크롤한다
+  ui.after.push(() => {
+    const sc = document.querySelector('.tg-scroll'); const cur = pos.get(currentId);
+    if (!sc || !cur) return;
+    sc.scrollLeft = Math.max(0, cur.x + NW / 2 - sc.clientWidth / 2);
+    sc.scrollTop = Math.max(0, cur.y + NH / 2 - sc.clientHeight / 2);
+  });
+  return html`<div class="tg-scroll"><svg class="tg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="--gw:${W}px" role="group" aria-label="계보 그림 · 프로젝트 ${all.filter((x) => !x.deleted).length}개">
     <g class="tg-edges">${edges}</g><g>${nodes}</g></svg></div>
     <p class="faint xs" style="margin:8px 0 0">왼쪽이 원본, 오른쪽으로 갈수록 그 수정본입니다. 노드를 누르면 그 프로젝트로 이동합니다. +/− 는 원본 대비 바꾼 줄 수.</p>`;
 }
@@ -3155,7 +3222,8 @@ function safe(fn, lockEl) {
   Promise.resolve(r).catch((e) => { console.error(e); toast(e.message, 'error'); }).finally(done);
 }
 const resetUi = () => { ui.editors = {}; ui.editor = null; ui.newDraft = null; ui.serverStatus = null; ui.serverStatusTried = false; ui.serverStatusErr = null; ui.ping = null; ui.storage = null; ui.storageTried = false; ui.storageErr = null; ui.roster = null;
-  ui.scratch = null; ui.picker = null; ui.pyEntry = null; if (ui.present) exitPresent(); };
+  ui.scratch = null; ui.picker = null; ui.pyEntry = null; if (ui.present) exitPresent();
+  blameCache.clear(); lineStatsCache.clear(); };
 const Actions = {
   toggleMenu(el) {
     const open = document.body.classList.toggle('nav-open');
